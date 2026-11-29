@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\AccessAuditLog;
 use App\Models\AccessGroup;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -247,5 +246,13 @@ class RoleBasedAccessControlTest extends TestCase
         $response->assertSessionHas('error');
         $this->assertTrue($superAdmin->fresh()->is_active);
     }
-}
 
+    public function test_non_admin_cannot_query_or_enroll_super_fingerprints(): void
+    {
+        $operator = User::factory()->create(['role' => User::ROLE_OPERATOR]);
+
+        $this->actingAs($operator)->get(route('super-fingerprints.index'))->assertOk();
+        $this->actingAs($operator)->getJson(route('super-fingerprints.records'))->assertForbidden();
+        $this->actingAs($operator)->post(route('super-fingerprints.enroll'), [])->assertForbidden();
+    }
+}

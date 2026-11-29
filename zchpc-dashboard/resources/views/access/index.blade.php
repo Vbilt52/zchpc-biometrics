@@ -45,6 +45,33 @@
         <a href="{{ route('access.matrix.index') }}" class="btn btn-outline"><i class="fa-solid fa-table-cells"></i> Access matrix</a>
         <a href="{{ route('access.sync.index') }}" class="btn btn-outline"><i class="fa-solid fa-rotate"></i> Synchronization</a>
         @can('access.manage')
+            @if(($terminals ?? collect())->isNotEmpty())
+                <div class="dropdown" style="position:relative;display:inline-block;">
+                    <button class="btn btn-outline" id="accessImportBtn" type="button" onclick="toggleAccessImportMenu(event)">
+                        <i class="fa-solid fa-file-import"></i> Import from Device <i class="fa-solid fa-chevron-down" style="font-size:.72rem;margin-left:.25rem;"></i>
+                    </button>
+                    <div id="accessImportMenu" class="dropdown-menu" style="display:none;position:absolute;right:0;top:100%;margin-top:.35rem;background:#ffffff;border:1px solid var(--zchpc-border, #e2e8f0);border-radius:8px;box-shadow:0 10px 15px -3px rgba(0,0,0,0.1),0 4px 6px -2px rgba(0,0,0,0.05);z-index:50;min-width:235px;padding:.35rem 0;">
+                        <form action="{{ route('personnel.import.all') }}" method="POST" style="margin:0;">
+                            @csrf
+                            <input type="hidden" name="redirect_to" value="access">
+                            <button type="submit" class="dropdown-item export-dropdown-item" style="width:100%;display:flex;align-items:center;gap:.65rem;padding:.6rem 1rem;color:var(--zchpc-text, #1e293b);background:none;border:none;cursor:pointer;text-align:left;font-size:.875rem;font-weight:600;">
+                                <i class="fa-solid fa-layer-group" style="color:var(--zchpc-primary);width:18px;"></i>
+                                <span>Import from All Devices</span>
+                            </button>
+                        </form>
+                        @foreach($terminals as $terminal)
+                            <form action="{{ route('personnel.import', $terminal) }}" method="POST" style="margin:0;border-top:1px solid #f1f5f9;">
+                                @csrf
+                                <input type="hidden" name="redirect_to" value="access">
+                                <button type="submit" class="dropdown-item export-dropdown-item" style="width:100%;display:flex;align-items:center;gap:.65rem;padding:.55rem 1rem;color:var(--zchpc-text, #1e293b);background:none;border:none;cursor:pointer;text-align:left;font-size:.85rem;">
+                                    <i class="fa-solid fa-server" style="color:var(--zchpc-primary);width:18px;font-size:.8rem;"></i>
+                                    <span>{{ $terminal->name }}</span>
+                                </button>
+                            </form>
+                        @endforeach
+                    </div>
+                </div>
+            @endif
             <a href="{{ route('access.users.create') }}" class="btn btn-primary"><i class="fa-solid fa-user-plus"></i> Add New User</a>
         @endcan
     </div>
@@ -236,12 +263,30 @@
         menu.style.display = (menu.style.display === 'block') ? 'none' : 'block';
     }
 
+    function toggleAccessImportMenu(e) {
+        if (e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+        var menu = document.getElementById('accessImportMenu');
+        if (!menu) return;
+        menu.style.display = (menu.style.display === 'block') ? 'none' : 'block';
+    }
+
     document.addEventListener('click', function(e) {
         var menu = document.getElementById('exportDropdownMenu');
         var btn = document.getElementById('exportDropdownBtn');
         if (menu && menu.style.display === 'block') {
             if (!menu.contains(e.target) && !btn.contains(e.target)) {
                 menu.style.display = 'none';
+            }
+        }
+
+        var importMenu = document.getElementById('accessImportMenu');
+        var importBtn = document.getElementById('accessImportBtn');
+        if (importMenu && importMenu.style.display === 'block') {
+            if (!importMenu.contains(e.target) && (!importBtn || !importBtn.contains(e.target))) {
+                importMenu.style.display = 'none';
             }
         }
     });

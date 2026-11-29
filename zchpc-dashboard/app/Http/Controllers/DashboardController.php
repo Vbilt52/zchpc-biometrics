@@ -15,6 +15,7 @@ use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\TerminalEventSync;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\View\View;
@@ -44,12 +45,9 @@ class DashboardController extends Controller
         $todayEvents = AccessEvent::where('occurred_at', '>=', $todayStart)->grantedAccess()->get(['employee_no']);
         $uniquePresentToday = $todayEvents->whereNotNull('employee_no')->pluck('employee_no')->unique()->count();
 
-        // Match named controllers; channel numbers are only unique within a controller.
-        $serverRoomEntries = AccessEvent::where('occurred_at', '>=', $todayStart)
-            ->grantedAccess()->whereHas('terminal', fn ($q) => $q->whereRaw('LOWER(name) = ?', ['server room']))->count();
-
-        $upsRoomEntries = AccessEvent::where('occurred_at', '>=', $todayStart)
-            ->grantedAccess()->whereHas('terminal', fn ($q) => $q->whereRaw('LOWER(name) = ?', ['ups room']))->count();
+        // High security zone entries resolved dynamically by terminal/door name.
+        $serverRoomEntries = $this->zoneEntryCount($todayStart, 'Server Room');
+        $upsRoomEntries = $this->zoneEntryCount($todayStart, 'UPS Room');
 
         $failedAttemptsToday = AccessEvent::where('occurred_at', '>=', $todayStart)->failedAttempt()->count();
         $totalAccessToday = AccessEvent::where('occurred_at', '>=', $todayStart)->count();
@@ -302,5 +300,39 @@ class DashboardController extends Controller
             'healthTitle',
             'healthSubtitle'
         );
+    }
+
+    /**
+     * Count today's granted access events matching a high-security zone by terminal or door name.
+     */
+    private function zoneEntryCount(\Carbon\CarbonInterface $todayStart, string $keyword): int
+    {
+        $terminalIds = Terminal::query()
+            ->where('name', 'like', '%'.$keyword.'%')
+            ->pluck('id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+
+        $doors = Door::query()
+            ->where('name', 'like', '%'.$keyword.'%')
+            ->get(['terminal_id', 'door_no']);
+
+        return AccessEvent::where('occurred_at', '>=', $todayStart)
+            ->grantedAccess()
+            ->where(function ($query) use ($terminalIds, $doors): void {
+                if ($terminalIds !== []) {
+                    $query->whereIn('terminal_id', $terminalIds);
+                }
+                foreach ($doors as $door) {
+                    $query->orWhere(function ($q) use ($door): void {
+                        $q->where('terminal_id', $door->terminal_id)
+                            ->where('raw_payload->doorNo', (int) $door->door_no);
+                    });
+                }
+                if ($terminalIds === [] && $doors->isEmpty()) {
+                    $query->whereRaw('1 = 0');
+                }
+            })
+            ->count();
     }
 }

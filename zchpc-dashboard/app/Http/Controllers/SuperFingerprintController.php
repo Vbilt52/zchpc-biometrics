@@ -9,6 +9,7 @@ use App\Services\PendingTerminalSyncService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\View\View;
 use Shaykhnazar\HikvisionIsapi\Client\DeviceManager;
 use Shaykhnazar\HikvisionIsapi\Client\HikvisionClient;
@@ -19,6 +20,8 @@ class SuperFingerprintController extends Controller
 
     public function index(): View
     {
+        Gate::authorize('access.view');
+
         return view('super-fingerprints.index', [
             'assignments' => TerminalSuperFingerprint::with(['terminal', 'personnel'])
                 ->latest('updated_at')
@@ -35,6 +38,8 @@ class SuperFingerprintController extends Controller
      */
     public function records(Request $request): JsonResponse
     {
+        Gate::authorize('access.manage');
+
         $validated = $request->validate([
             'terminal_id' => ['required', 'integer', 'exists:terminals,id'],
             'personnel_id' => ['required', 'integer', 'exists:personnel,id'],
@@ -95,6 +100,8 @@ class SuperFingerprintController extends Controller
      */
     public function enroll(Request $request): RedirectResponse
     {
+        Gate::authorize('access.manage');
+
         $validated = $request->validate([
             'terminal_id' => ['required', 'integer', 'exists:terminals,id'],
             'personnel_id' => ['required', 'integer', 'exists:personnel,id'],

@@ -100,9 +100,23 @@
 
         {{-- Door Rights --}}
         <div class="table-card animate-fade-in delay-200" style="margin-bottom:1.25rem;">
-            <div class="table-header"><h2 style="font-size:0.9rem;">Channels within assigned devices</h2></div>
+            <div class="table-header" style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;">
+                <h2 style="font-size:0.9rem;">Door Permissions</h2>
+                @can('access.manage')
+                    <a href="{{ route('access.users.show', $personnel) }}" style="font-size:.78rem;font-weight:600;color:var(--zchpc-primary);text-decoration:none;">Manage doors &rarr;</a>
+                @endcan
+            </div>
             <div style="padding:1rem 1.25rem;">
-                @if($personnel->door_right)
+                @if($personnel->doors->isNotEmpty())
+                <div style="display:flex;flex-direction:column;gap:.5rem;">
+                    @foreach($personnel->doors as $door)
+                    <div style="padding:.45rem .75rem;background:rgba(0,74,134,.07);color:var(--zchpc-primary);border-radius:var(--radius-md);font-size:0.85rem;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+                        <span><i class="fa-solid fa-door-open"></i> {{ $door->name }}</span>
+                        <small style="font-weight:400;color:var(--zchpc-text-muted);">{{ $door->terminal?->name ?? 'No controller' }}</small>
+                    </div>
+                    @endforeach
+                </div>
+                @elseif($personnel->door_right)
                 <div style="display:flex;flex-direction:column;gap:.5rem;">
                     @foreach(explode(',', $personnel->door_right) as $door)
                     @php $doorTitle = 'Device channel '.trim($door); @endphp
@@ -112,16 +126,21 @@
                     @endforeach
                 </div>
                 @else
-                <span style="color:var(--zchpc-text-muted);font-size:0.85rem;">No door rights assigned.</span>
+                <span style="color:var(--zchpc-text-muted);font-size:0.85rem;">No door permissions assigned.</span>
                 @endif
             </div>
         </div>
 
         {{-- Actions --}}
         <div style="display:flex;flex-direction:column;gap:.6rem;">
+            @can('access.manage')
+            <a href="{{ route('access.users.show', $personnel) }}" class="btn btn-primary" style="justify-content:center;font-weight:600;">
+                <i class="fa-solid fa-door-closed"></i> Add / Remove Door Permissions
+            </a>
+            @endcan
             @can('personnel.edit')
-            <a href="{{ route('personnel.edit', ['personnel' => $personnel, 'list' => \App\Support\PersonnelListState::query(request())]) }}" class="btn btn-primary" style="justify-content:center;font-weight:600;">
-                <i class="fa-solid fa-pen"></i> Edit Person & Permissions
+            <a href="{{ route('personnel.edit', ['personnel' => $personnel, 'list' => \App\Support\PersonnelListState::query(request())]) }}" class="btn btn-outline" style="justify-content:center;font-weight:600;">
+                <i class="fa-solid fa-pen"></i> Edit Person &amp; Permissions
             </a>
             @endcan
             @can('personnel.deactivate')

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\FingerprintEnrollment;
 use App\Models\PendingTerminalSync;
 use App\Models\Terminal;
@@ -142,6 +143,16 @@ class DeviceHealthService
 
             $this->publishCache($terminal, $outcome['ok'], $outcome['info']);
             $this->alerts->deviceChecked($terminal, $previousStatus, $outcome);
+
+            // When an async queue is configured, dispatch the sync job immediately
+            // on recovery so pending grants don't wait for the next cron tick.
+            if ($outcome['ok']
+                && $previousStatus !== Terminal::STATUS_ONLINE
+                && config('queue.default') !== 'sync'
+                && PendingTerminalSync::where('terminal_id', $terminal->id)->exists()
+            ) {
+                ProcessAccessSyncJob::dispatch();
+            }
 
             $action = match ($source) {
                 'reconnect' => 'reconnect',

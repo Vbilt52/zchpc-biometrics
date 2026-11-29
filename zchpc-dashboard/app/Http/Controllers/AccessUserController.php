@@ -59,6 +59,7 @@ class AccessUserController extends Controller
             'drafts' => Personnel::query()->where('status', Personnel::STATUS_DRAFT)
                 ->with('accessGroup')->latest('updated_at')->limit(10)->get(),
             'departments' => AccessGroup::orderBy('name')->get(),
+            'terminals' => Terminal::apiManaged()->orderBy('phase')->orderBy('name')->get(),
             'filters' => ['search' => $search, 'department' => $department ?: null, 'state' => $state, 'sync' => $sync],
             'stats' => [
                 'people' => Personnel::query()->onboarded()->count(),
@@ -356,6 +357,7 @@ class AccessUserController extends Controller
             'personnel' => $personnel,
             'controllerStates' => $this->access->controllerStates($personnel),
             'grantedDoors' => $grantedDoors,
+            'grantedDoorIds' => $grantedDoors->pluck('id')->map(fn ($id): int => (int) $id)->all(),
             'availableDoors' => $this->catalog->groupedDoors(),
             'accessGroups' => AccessGroup::query()->with('doors')->orderBy('name')->get(),
             'history' => $personnel->accessEvents()->orderByDesc('occurred_at')->limit(15)->get(),
@@ -481,6 +483,33 @@ class AccessUserController extends Controller
 
         return redirect()->route('access.users.enroll', $personnel)
             ->with('success', 'Enrollment retried. Ask '.$personnel->name.' to use the terminal now.');
+    }
+
+    public function syncDoors(Request $request, Personnel $personnel): RedirectResponse
+    {
+        Gate::authorize('access.manage');
+
+        $validated = $request->validate([
+            'door_ids' => ['nullable', 'array', 'max:100'],
+            'door_ids.*' => ['integer', 'distinct', 'exists:doors,id'],
+            'expires_at' => ['nullable', 'date', 'after:now'],
+        ]);
+
+        try {
+            $result = $this->access->syncDoors(
+                $personnel,
+                array_map('intval', $validated['door_ids'] ?? []),
+                $request->user(),
+                isset($validated['expires_at'])
+                    ? Carbon::parse($validated['expires_at'], config('attendance.timezone'))->utc()
+                    : null,
+                DeviceActivityLogger::requestIp(),
+            );
+        } catch (\Throwable $error) {
+            return back()->withInput()->with('error', $error->getMessage());
+        }
+
+        return back()->with('success', 'Door permissions updated. '.$this->syncSentence($result));
     }
 
     public function grantDoors(Request $request, Personnel $personnel): RedirectResponse

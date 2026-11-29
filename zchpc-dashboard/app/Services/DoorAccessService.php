@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\Door;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -47,20 +48,7 @@ class DoorAccessService
             throw ValidationException::withMessages(['doors' => 'Select at least one door to grant.']);
         }
 
-        $doors = Door::query()->whereIn('id', $doorIds)->get();
-        if ($doors->count() !== count($doorIds)) {
-            throw ValidationException::withMessages(['doors' => 'One or more selected doors no longer exist.']);
-        }
-
-        foreach ($doors as $door) {
-            if (! $door->is_active) {
-                throw ValidationException::withMessages(['doors' => $door->name.' is out of service and cannot be granted.']);
-            }
-
-            if (! $door->isDeployable()) {
-                throw ValidationException::withMessages(['doors' => $door->name.' has no controller, so access cannot be deployed.']);
-            }
-        }
+        $doors = $this->validateDeployableDoors($doorIds);
 
         DB::transaction(function () use ($personnel, $doors, $actor, $expiresAt, $planTemplate): void {
             foreach ($doors as $door) {
@@ -84,6 +72,130 @@ class DoorAccessService
             $actor, $personnel, ipAddress: $ipAddress);
 
         return $this->apply($personnel->refresh(), $actor, $doors->pluck('terminal_id')->filter()->unique()->values()->all());
+    }
+
+    /**
+     * Reconcile a person's complete set of granted doors (adding newly selected
+     * doors and revoking deselected ones) and immediately sync affected controllers.
+     *
+     * @param  list<int>  $doorIds
+     * @return array{terminals: list<Terminal>, synced: int, pending: int}
+     */
+    public function syncDoors(
+        Personnel $personnel,
+        array $doorIds,
+        ?User $actor = null,
+        ?CarbonInterface $expiresAt = null,
+        ?string $ipAddress = null,
+    ): array {
+        if ($personnel->isDraft()) {
+            throw ValidationException::withMessages(['doors' => 'Complete onboarding before managing door access.']);
+        }
+
+        $doorIds = array_values(array_unique(array_map('intval', $doorIds)));
+        $currentDoors = $personnel->doors()->with('terminal')->get();
+        $currentIds = $currentDoors->pluck('id')->map(fn ($id): int => (int) $id)->all();
+
+        $grantIds = array_values(array_diff($doorIds, $currentIds));
+        $revokeIds = array_values(array_diff($currentIds, $doorIds));
+
+        $doorsToGrant = collect();
+        if ($grantIds !== []) {
+            $this->assertCanHoldAccess($personnel);
+            $doorsToGrant = $this->validateDeployableDoors($grantIds);
+        }
+
+        $doorsToRevoke = $revokeIds !== []
+            ? $currentDoors->whereIn('id', $revokeIds)->values()
+            : collect();
+
+        if ($doorsToGrant->isNotEmpty() || $doorsToRevoke->isNotEmpty()) {
+            DB::transaction(function () use ($personnel, $doorsToGrant, $doorsToRevoke, $actor, $expiresAt): void {
+                if ($doorsToRevoke->isNotEmpty()) {
+                    $personnel->doors()->detach($doorsToRevoke->pluck('id')->all());
+                }
+
+                foreach ($doorsToGrant as $door) {
+                    $personnel->doors()->syncWithoutDetaching([$door->id => [
+                        'plan_template_no' => $door->plan_template_no,
+                        'granted_by' => $actor?->id,
+                        'granted_by_name' => $actor?->name,
+                        'granted_at' => now(),
+                        'expires_at' => $expiresAt,
+                    ]]);
+                }
+            });
+        }
+
+        if ($doorsToGrant->isNotEmpty()) {
+            $this->audit->log('permission_granted', 'success',
+                'Granted '.$doorsToGrant->count().' door(s) to '.$personnel->name.'.',
+                [
+                    'doors' => $doorsToGrant->pluck('name')->all(),
+                    'terminals' => $doorsToGrant->pluck('terminal.name')->filter()->unique()->values()->all(),
+                    'expires_at' => $expiresAt?->toIso8601String(),
+                ],
+                $actor, $personnel, ipAddress: $ipAddress);
+        }
+
+        if ($doorsToRevoke->isNotEmpty()) {
+            $this->audit->log('permission_revoked', 'success',
+                'Revoked '.$doorsToRevoke->count().' door(s) from '.$personnel->name.'.',
+                ['doors' => $doorsToRevoke->pluck('name')->all()],
+                $actor, $personnel, ipAddress: $ipAddress);
+        }
+
+        $personnel->refresh()->loadMissing(['terminals', 'doors']);
+        $unconfirmedTerminalIds = $personnel->doors
+            ->pluck('terminal_id')
+            ->filter()
+            ->unique()
+            ->filter(function ($terminalId) use ($personnel): bool {
+                $pivot = $personnel->terminals->firstWhere('id', (int) $terminalId);
+
+                return $pivot === null
+                    || ! (bool) $pivot->pivot->access_allowed
+                    || (string) $pivot->pivot->sync_status !== 'confirmed';
+            });
+
+        $affectedTerminalIds = $doorsToGrant->pluck('terminal_id')
+            ->merge($doorsToRevoke->pluck('terminal_id'))
+            ->merge($unconfirmedTerminalIds)
+            ->filter()
+            ->map(fn ($id): int => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($affectedTerminalIds === []) {
+            return ['terminals' => [], 'synced' => 0, 'pending' => 0];
+        }
+
+        return $this->apply($personnel, $actor, $affectedTerminalIds);
+    }
+
+    /**
+     * @param  list<int>  $doorIds
+     * @return Collection<int, Door>
+     */
+    private function validateDeployableDoors(array $doorIds): Collection
+    {
+        $doors = Door::query()->with('terminal')->whereIn('id', $doorIds)->get();
+        if ($doors->count() !== count($doorIds)) {
+            throw ValidationException::withMessages(['doors' => 'One or more selected doors no longer exist.']);
+        }
+
+        foreach ($doors as $door) {
+            if (! $door->is_active) {
+                throw ValidationException::withMessages(['doors' => $door->name.' is out of service and cannot be granted.']);
+            }
+
+            if (! $door->isDeployable()) {
+                throw ValidationException::withMessages(['doors' => $door->name.' has no controller, so access cannot be deployed.']);
+            }
+        }
+
+        return $doors;
     }
 
     /**
@@ -303,6 +415,14 @@ class DoorAccessService
         }
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
+
+        // Any controller that could not be reached inline is already in
+        // pending_terminal_syncs. Dispatch the background job now so it is
+        // attempted again as soon as a queue worker is free, rather than
+        // waiting for the next scheduler tick (up to one minute away).
+        if ($result['pending'] > 0) {
+            ProcessAccessSyncJob::dispatch();
+        }
 
         return ['terminals' => $queue['terminals'], ...$result];
     }

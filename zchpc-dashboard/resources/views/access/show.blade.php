@@ -177,12 +177,24 @@
 
     @if($grantedDoors->isEmpty())
         <div style="padding:1rem 1.25rem;">
-            <p class="hint" style="margin:0;">No door access has been granted. This is the least-privilege default for every new person.</p>
+            <p class="hint" style="margin:0;">No door access has been granted yet. Select doors below and save to grant access.</p>
         </div>
     @else
         <div class="table-wrapper">
             <table>
-                <thead><tr><th>Door</th><th>Area</th><th>Controller</th><th>Granted</th><th>Expires</th><th>State</th></tr></thead>
+                <thead>
+                    <tr>
+                        <th>Door</th>
+                        <th>Area</th>
+                        <th>Controller</th>
+                        <th>Granted</th>
+                        <th>Expires</th>
+                        <th>State</th>
+                        @if($canManage && ! $personnel->isDraft())
+                            <th style="width:95px;">Action</th>
+                        @endif
+                    </tr>
+                </thead>
                 <tbody>
                 @foreach($grantedDoors as $door)
                     <tr>
@@ -200,6 +212,19 @@
                                 <span class="badge badge-muted">Door out of service</span>
                             @endif
                         </td>
+                        @if($canManage && ! $personnel->isDraft())
+                            <td>
+                                <form method="POST" action="{{ route('access.users.doors.revoke', $personnel) }}" style="margin:0;"
+                                      onsubmit="return confirm('Remove access to {{ addslashes($door->name) }}? Other doors stay granted.')">
+                                    @csrf
+                                    <input type="hidden" name="door_ids[]" value="{{ $door->id }}">
+                                    <input type="hidden" name="confirm" value="1">
+                                    <button class="btn btn-outline" type="submit" style="padding:.25rem .55rem;font-size:.74rem;color:var(--danger);border-color:rgba(239,68,68,.35);">
+                                        <i class="fa-solid fa-xmark"></i> Remove
+                                    </button>
+                                </form>
+                            </td>
+                        @endif
                     </tr>
                 @endforeach
                 </tbody>
@@ -208,70 +233,54 @@
     @endif
 
     @if($canManage && ! $personnel->isDraft())
-        <div style="padding:0 1.25rem 1.25rem;">
-            @if($grantedDoors->isNotEmpty())
-                <form method="POST" action="{{ route('access.users.doors.revoke', $personnel) }}" style="margin-top:.75rem;"
-                      onsubmit="return confirm('Revoke the selected doors? Unrelated doors stay granted.')">
-                    @csrf
-                    <div class="form-label">Revoke specific doors</div>
-                    <div style="display:flex;flex-direction:column;gap:.25rem;margin-bottom:.6rem;">
-                        @foreach($grantedDoors as $door)
-                            <label class="door-option" style="padding:.15rem .25rem;">
-                                <input type="checkbox" name="door_ids[]" value="{{ $door->id }}">
-                                <span>{{ $door->name }} <small>{{ $door->controllerLabel() }}</small></span>
-                            </label>
-                        @endforeach
+        <div style="padding:1rem 1.25rem 1.25rem;border-top:1px solid var(--zchpc-border);">
+            <form method="POST" action="{{ route('access.users.doors.sync', $personnel) }}" id="manage-doors-form">
+                @csrf
+                @method('PUT')
+
+                <div style="display:flex;justify-content:space-between;gap:.75rem;flex-wrap:wrap;align-items:center;margin-bottom:.65rem;">
+                    <div>
+                        <div class="form-label" style="margin-bottom:.15rem;">Add or remove door permissions</div>
+                        <p class="hint" style="margin:0;">Check doors to grant access or uncheck doors to remove access. Changes sync to the door controllers immediately.</p>
                     </div>
-                    <label style="display:flex;gap:.5rem;align-items:center;font-size:.8rem;margin-bottom:.5rem;">
-                        <input type="checkbox" name="confirm" value="1" required>
-                        I confirm this revocation. It does not affect the person's other doors.
-                    </label>
-                    <button class="btn btn-outline" type="submit" style="color:var(--danger);">
-                        <i class="fa-solid fa-ban"></i> Revoke selected doors
-                    </button>
-                </form>
-            @endif
+                    <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-outline" id="select-all-doors" style="padding:.3rem .65rem;font-size:.75rem;">Select all</button>
+                        <button type="button" class="btn btn-outline" id="clear-all-doors" style="padding:.3rem .65rem;font-size:.75rem;">Clear all</button>
+                    </div>
+                </div>
 
-            <details style="margin-top:1rem;">
-                <summary class="btn btn-primary" style="display:inline-flex;cursor:pointer;">Grant additional doors</summary>
-                <form method="POST" action="{{ route('access.users.doors.grant', $personnel) }}" id="grant-doors-form" style="margin-top:1rem;">
-                    @csrf
-                    @if($accessGroups->isNotEmpty())
-                        <div style="margin-bottom:.75rem;">
-                            <span class="form-label">Apply a predefined access group</span>
-                            <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
-                                @foreach($accessGroups as $group)
-                                    @if($group->doors->isNotEmpty())
-                                        <button type="button" class="btn btn-outline js-apply-group"
-                                                data-door-ids="{{ $group->doors->pluck('id')->toJson() }}"
-                                                style="padding:.3rem .6rem;font-size:.75rem;">
-                                            {{ $group->name }} ({{ $group->doors->count() }})
-                                        </button>
-                                    @endif
-                                @endforeach
-                            </div>
-                        </div>
-                    @endif
-
-                    @include('access.partials.door-tree', ['doors' => $availableDoors, 'selectedDoorIds' => []])
-                    @error('door_ids')<p class="form-error">{{ $message }}</p>@enderror
-
-                    <div class="form-grid" style="margin-top:.75rem;">
-                        <div class="form-field">
-                            <label class="form-label" for="expires_at">Expires (optional)</label>
-                            <input class="form-input" id="expires_at" type="datetime-local" name="expires_at">
-                            <p class="hint">Leave empty for permanent access within the person's access window.</p>
+                @if($accessGroups->isNotEmpty())
+                    <div style="margin-bottom:.75rem;">
+                        <span class="form-label">Add doors from a predefined access group</span>
+                        <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+                            @foreach($accessGroups as $group)
+                                @if($group->doors->isNotEmpty())
+                                    <button type="button" class="btn btn-outline js-apply-group"
+                                            data-door-ids="{{ $group->doors->pluck('id')->toJson() }}"
+                                            style="padding:.3rem .6rem;font-size:.75rem;">
+                                        {{ $group->name }} ({{ $group->doors->count() }})
+                                    </button>
+                                @endif
+                            @endforeach
                         </div>
                     </div>
+                @endif
 
-                    <label style="display:flex;gap:.5rem;align-items:flex-start;font-size:.8rem;margin-bottom:.6rem;">
-                        <input type="checkbox" name="confirm" value="1" required style="margin-top:.15rem;">
-                        I confirm these doors. Only the selected doors will be written; every other door remains denied.
-                    </label>
+                @include('access.partials.door-tree', ['doors' => $availableDoors, 'selectedDoorIds' => $grantedDoorIds])
+                @error('door_ids')<p class="form-error">{{ $message }}</p>@enderror
 
-                    <button class="btn btn-primary" type="submit"><i class="fa-solid fa-door-closed"></i> Save &amp; apply access</button>
-                </form>
-            </details>
+                <div class="form-grid" style="margin-top:.75rem;">
+                    <div class="form-field">
+                        <label class="form-label" for="expires_at">Expires for newly added doors (optional)</label>
+                        <input class="form-input" id="expires_at" type="datetime-local" name="expires_at">
+                        <p class="hint">Leave empty for permanent access within the person's access window.</p>
+                    </div>
+                </div>
+
+                <div style="display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;margin-top:.75rem;">
+                    <button class="btn btn-primary" type="submit"><i class="fa-solid fa-door-closed"></i> Save &amp; sync door permissions</button>
+                </div>
+            </form>
         </div>
     @endif
 </div>
@@ -367,8 +376,16 @@
 @push('scripts')
 <script>
 (() => {
-    const form = document.getElementById('grant-doors-form');
+    const form = document.getElementById('manage-doors-form');
     if (!form) return;
+
+    document.getElementById('select-all-doors')?.addEventListener('click', () => {
+        form.querySelectorAll('input[name="door_ids[]"]').forEach((box) => { box.checked = true; });
+    });
+
+    document.getElementById('clear-all-doors')?.addEventListener('click', () => {
+        form.querySelectorAll('input[name="door_ids[]"]').forEach((box) => { box.checked = false; });
+    });
 
     form.querySelectorAll('.js-apply-group').forEach((button) => {
         button.addEventListener('click', () => {

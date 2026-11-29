@@ -46,4 +46,3 @@ class LeadershipUsersTest extends TestCase
         ]));
     }
 }
-

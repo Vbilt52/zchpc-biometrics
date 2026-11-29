@@ -10,6 +10,7 @@ use App\Models\Terminal;
 use App\Services\AccessAuditLogger;
 use App\Services\AccessWizard;
 use App\Services\DeviceActivityLogger;
+use App\Services\DeviceHealthService;
 use App\Services\DoorAccessService;
 use App\Services\DoorCatalog;
 use App\Services\FingerprintEnrollmentService;
@@ -130,7 +131,7 @@ class AccessWizardController extends Controller
 
         if ($terminal->status === Terminal::STATUS_ONLINE && ! $terminal->isOnline()) {
             try {
-                app(\App\Services\DeviceHealthService::class)->check($terminal, 'enrollment');
+                app(DeviceHealthService::class)->check($terminal, 'enrollment');
                 $terminal->refresh();
             } catch (\Throwable) {
             }

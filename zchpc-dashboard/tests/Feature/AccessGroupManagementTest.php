@@ -63,4 +63,19 @@ class AccessGroupManagementTest extends TestCase
             'doors' => [1],
         ];
     }
+
+    public function test_non_admin_users_can_view_but_cannot_modify_access_groups(): void
+    {
+        $operator = User::factory()->create(['role' => User::ROLE_OPERATOR]);
+        $group = AccessGroup::firstOrFail();
+
+        $this->actingAs($operator)->get(route('access-groups.index'))->assertOk();
+        $this->actingAs($operator)->get(route('access-groups.create'))->assertForbidden();
+        $this->actingAs($operator)->post(route('access-groups.store'), ['name' => 'Unauthorized Group'])->assertForbidden();
+        $this->actingAs($operator)->get(route('access-groups.edit', $group))->assertForbidden();
+        $this->actingAs($operator)->put(route('access-groups.update', $group), ['name' => 'Renamed'])->assertForbidden();
+        $this->actingAs($operator)->delete(route('access-groups.destroy', $group))->assertForbidden();
+
+        $this->assertDatabaseMissing('access_groups', ['name' => 'Unauthorized Group']);
+    }
 }

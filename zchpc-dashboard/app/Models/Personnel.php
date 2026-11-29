@@ -174,7 +174,7 @@ class Personnel extends Model
      */
     public function doorRightFor(?Terminal $terminal): string
     {
-        if (! $this->hasDoorGrants()) {
+        if (! $this->hasDoorGrants() || ($terminal !== null && ! $terminal->doors()->exists())) {
             return (string) ($this->door_right ?: '1');
         }
 
@@ -197,7 +197,7 @@ class Personnel extends Model
      */
     public function rightPlanFor(?Terminal $terminal): array
     {
-        if (! $this->hasDoorGrants()) {
+        if (! $this->hasDoorGrants() || ($terminal !== null && ! $terminal->doors()->exists())) {
             return $this->right_plan ?: [['doorNo' => 1, 'planTemplateNo' => '1']];
         }
 

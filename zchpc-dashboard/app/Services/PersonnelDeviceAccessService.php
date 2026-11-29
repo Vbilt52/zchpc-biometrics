@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\DeviceSyncEvent;
+use App\Models\Door;
 use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -37,15 +38,80 @@ class PersonnelDeviceAccessService
             }
             DB::transaction(function () use ($person, $attributes, $selected): void {
                 $person->update($attributes);
+                $selectedIds = array_map('intval', $selected);
+                $channels = $this->parseChannels((string) ($attributes['door_right'] ?? $person->door_right ?? '1'));
+
                 foreach (Terminal::apiManaged()->get() as $terminal) {
-                    $allowed = in_array($terminal->id, array_map('intval', $selected), true);
+                    $allowed = in_array($terminal->id, $selectedIds, true);
                     $person->terminals()->syncWithoutDetaching([$terminal->id => ['access_allowed' => $allowed, 'sync_status' => 'pending']]);
+                    $this->syncTerminalDoors($person, $terminal, $allowed, $channels);
                     $this->queue($person, $terminal, 'Waiting for device confirmation.');
                 }
             });
 
             return $this->attemptPerson($person);
         });
+    }
+
+    /**
+     * Keep door-level grants aligned with terminal-level edits made in the
+     * Personnel module so door permissions and device assignments never drift.
+     *
+     * @param  list<int>  $channels
+     */
+    private function syncTerminalDoors(Personnel $person, Terminal $terminal, bool $allowed, array $channels): void
+    {
+        $terminalDoors = Door::query()->where('terminal_id', $terminal->id)->orderBy('door_no')->get();
+        if ($terminalDoors->isEmpty()) {
+            return;
+        }
+
+        if (! $allowed) {
+            $person->doors()->detach($terminalDoors->pluck('id')->all());
+
+            return;
+        }
+
+        if ($person->doors()->where('doors.terminal_id', $terminal->id)->exists()) {
+            return;
+        }
+
+        $activeDoors = $terminalDoors->where('is_active', true);
+        if ($activeDoors->isEmpty()) {
+            return;
+        }
+
+        $matching = $activeDoors->whereIn('door_no', $channels);
+        if ($matching->isEmpty()) {
+            $matching = $activeDoors->where('door_no', 1);
+        }
+        if ($matching->isEmpty()) {
+            $matching = $activeDoors->take(1);
+        }
+
+        $actor = auth()->user();
+        $attachments = [];
+        foreach ($matching as $door) {
+            $attachments[$door->id] = [
+                'plan_template_no' => $door->plan_template_no ?: '1',
+                'granted_by' => $actor?->id,
+                'granted_by_name' => $actor?->name ?? 'System',
+                'granted_at' => now(),
+            ];
+        }
+
+        $person->doors()->syncWithoutDetaching($attachments);
+    }
+
+    /** @return list<int> */
+    private function parseChannels(string $doorRight): array
+    {
+        $channels = array_values(array_unique(array_filter(
+            array_map('intval', explode(',', $doorRight)),
+            static fn (int $channel): bool => $channel >= 1 && $channel <= 64,
+        )));
+
+        return $channels !== [] ? $channels : [1];
     }
 
     /** Retry existing assignments only; this must never grant access to another device. */

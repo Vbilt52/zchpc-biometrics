@@ -11,6 +11,7 @@ use App\Services\AccessAuditLogger;
 use App\Services\DeviceActivityLogger;
 use App\Services\PendingTerminalSyncService;
 use App\Services\PersonnelDeviceIdentity;
+use App\Services\TerminalPersonImportService;
 use App\Support\PersonnelListState;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -22,9 +23,7 @@ use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
 use Shaykhnazar\HikvisionIsapi\Client\DeviceManager;
-use Shaykhnazar\HikvisionIsapi\DTOs\Person;
 use Shaykhnazar\HikvisionIsapi\Services\FingerprintService;
-use Shaykhnazar\HikvisionIsapi\Services\PersonService;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class PersonnelController extends Controller
@@ -33,11 +32,17 @@ class PersonnelController extends Controller
         private readonly DeviceManager $deviceManager,
         private readonly PendingTerminalSyncService $pendingSyncs,
         private readonly ?AccessAuditLogger $audit = null,
+        private readonly ?TerminalPersonImportService $importer = null,
     ) {}
 
     private function audit(): AccessAuditLogger
     {
         return $this->audit ?? app(AccessAuditLogger::class);
+    }
+
+    private function importer(): TerminalPersonImportService
+    {
+        return $this->importer ?? app(TerminalPersonImportService::class);
     }
 
     // =========================================================================
@@ -407,7 +412,7 @@ class PersonnelController extends Controller
 
     public function show(Personnel $personnel): View
     {
-        $personnel->load(['terminals', 'accessGroup', 'pendingSyncs']);
+        $personnel->load(['terminals', 'accessGroup', 'pendingSyncs', 'doors.terminal']);
         $terminals = Terminal::apiManaged()->orderBy('phase')->get();
         $syncedIds = $personnel->terminals->filter(fn ($terminal) => (bool) $terminal->pivot->access_allowed)->pluck('id')->toArray();
 
@@ -543,137 +548,49 @@ class PersonnelController extends Controller
     /**
      * Import all users from a specific terminal into local DB.
      */
-    public function import(Terminal $terminal): RedirectResponse
+    public function import(Request $request, Terminal $terminal): RedirectResponse
     {
         if (! $terminal->supports('personnel_sync')) {
             return back()->with('error', "{$terminal->name} does not provide the Hikvision personnel API.");
         }
 
         try {
-            $client = $this->deviceManager->device($terminal->name);
-            $service = new PersonService($client);
-        } catch (\Throwable $e) {
-            return back()->with('error', "Cannot connect to {$terminal->name}: ".$e->getMessage());
-        }
-
-        $imported = 0;
-        $updated = 0;
-        $errors = [];
-
-        try {
-            foreach ($service->all(pageSize: 30) as $person) {
-                /** @var Person $person */
-                try {
-                    if (PersonnelDeviceIdentity::excluded($terminal, $person->employeeNo)) {
-                        continue;
-                    }
-                    $existing = PersonnelDeviceIdentity::resolve($terminal, $person->employeeNo);
-                    if ($existing?->trashed()) {
-                        $existing->terminals()->syncWithoutDetaching([$terminal->id => ['access_allowed' => false, 'sync_status' => 'pending']]);
-                        $this->pendingSyncs->queue($existing, $terminal, 'Removed identity found during import.');
-
-                        continue;
-                    }
-
-                    $data = [
-                        'name' => $person->name,
-                        'user_type' => $person->userType->value === 'blocklist' ? 'normal' : $person->userType->value,
-                        'valid_enabled' => true,
-                        'begin_time' => $person->validEnabled && $person->beginTime ? Carbon::parse($person->beginTime, config('attendance.device_timezone'))->utc() : null,
-                        'end_time' => $person->validEnabled && $person->endTime ? Carbon::parse($person->endTime, config('attendance.device_timezone'))->utc() : null,
-                        'door_right' => $person->doorRight,
-                        'right_plan' => $person->rightPlan ?: null,
-                        'phone_number' => $person->phoneNumber,
-                    ];
-
-                    if ($existing) {
-                        // Existing local edits and device restrictions remain authoritative.
-                        $record = $existing;
-                        $updated++;
-                    } else {
-                        $record = Personnel::create(array_merge(['employee_no' => $person->employeeNo], $data));
-                        $imported++;
-                    }
-
-                    // Record sync relationship
-                    if (! $record->terminals()->whereKey($terminal->id)->exists()) {
-                        $record->terminals()->syncWithoutDetaching([
-                            $terminal->id => ['synced_at' => now(), 'access_allowed' => $person->userType->value !== 'blocklist', 'sync_status' => 'imported'],
-                        ]);
-                    }
-                } catch (\Throwable $e) {
-                    $errors[] = $e->getMessage();
-                }
-            }
+            $summary = $this->importer()->importFromTerminal($terminal);
         } catch (\Throwable $e) {
             return back()->with('error', "Import failed from {$terminal->name}: ".$e->getMessage());
         }
 
-        $msg = "Import from '{$terminal->name}' complete: {$imported} new, {$updated} existing profiles retained.";
-        if (! empty($errors)) {
-            $msg .= ' Errors: '.implode('; ', array_slice($errors, 0, 3));
+        $msg = "Import from '{$terminal->name}' complete: {$summary['imported']} new, {$summary['updated']} existing profiles retained.";
+        if (! empty($summary['errors'])) {
+            $msg .= ' Errors: '.implode('; ', array_slice($summary['errors'], 0, 3));
         }
 
-        return redirect()->route('personnel.index')->with('success', $msg);
+        $targetRoute = $request->input('redirect_to') === 'access' ? 'access.index' : 'personnel.index';
+
+        return redirect()->route($targetRoute)->with('success', $msg);
     }
 
     /**
      * Import from ALL online terminals.
      */
-    public function importAll(): RedirectResponse
+    public function importAll(Request $request): RedirectResponse
     {
         $terminals = Terminal::apiManaged()->get();
         $results = [];
 
         foreach ($terminals as $terminal) {
             try {
-                $client = $this->deviceManager->device($terminal->name);
-                $service = new PersonService($client);
-                $count = 0;
-
-                foreach ($service->all(pageSize: 30) as $person) {
-                    if (PersonnelDeviceIdentity::excluded($terminal, $person->employeeNo)) {
-                        continue;
-                    }
-                    $existing = PersonnelDeviceIdentity::resolve($terminal, $person->employeeNo);
-                    if ($existing?->trashed()) {
-                        $existing->terminals()->syncWithoutDetaching([$terminal->id => ['access_allowed' => false, 'sync_status' => 'pending']]);
-                        $this->pendingSyncs->queue($existing, $terminal, 'Removed identity found during import.');
-
-                        continue;
-                    }
-                    $data = [
-                        'name' => $person->name,
-                        'user_type' => $person->userType->value === 'blocklist' ? 'normal' : $person->userType->value,
-                        'valid_enabled' => true,
-                        'begin_time' => $person->validEnabled && $person->beginTime ? Carbon::parse($person->beginTime, config('attendance.device_timezone'))->utc() : null,
-                        'end_time' => $person->validEnabled && $person->endTime ? Carbon::parse($person->endTime, config('attendance.device_timezone'))->utc() : null,
-                        'door_right' => $person->doorRight,
-                        'right_plan' => $person->rightPlan ?: null,
-                        'phone_number' => $person->phoneNumber,
-                    ];
-
-                    if ($existing) {
-                        // Existing local edits and device restrictions remain authoritative.
-                        $record = $existing;
-                    } else {
-                        $record = Personnel::create(array_merge(['employee_no' => $person->employeeNo], $data));
-                    }
-
-                    if (! $record->terminals()->whereKey($terminal->id)->exists()) {
-                        $record->terminals()->syncWithoutDetaching([
-                            $terminal->id => ['synced_at' => now(), 'access_allowed' => $person->userType->value !== 'blocklist', 'sync_status' => 'imported'],
-                        ]);
-                    }
-                    $count++;
-                }
+                $summary = $this->importer()->importFromTerminal($terminal);
+                $count = $summary['imported'] + $summary['updated'];
                 $results[] = "{$terminal->name}: {$count} records";
             } catch (\Throwable $e) {
                 $results[] = "{$terminal->name}: OFFLINE";
             }
         }
 
-        return redirect()->route('personnel.index')
+        $targetRoute = $request->input('redirect_to') === 'access' ? 'access.index' : 'personnel.index';
+
+        return redirect()->route($targetRoute)
             ->with('success', 'Import complete. '.implode(', ', $results));
     }
 

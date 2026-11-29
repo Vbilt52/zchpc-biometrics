@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\AccessEvent;
+use App\Models\Door;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\User;
@@ -84,5 +85,41 @@ class LiveDashboardAndSearchTest extends TestCase
                 'healthTitle',
                 'healthSubtitle',
             ]);
+    }
+
+    public function test_executive_dashboard_resolves_high_security_zones_dynamically(): void
+    {
+        $director = User::factory()->create(['role' => User::ROLE_DIRECTOR]);
+
+        // Create terminals with IDs that do not match the old hardcoded 2/3 assumption.
+        $other = Terminal::create([
+            'name' => 'Lobby', 'ip' => '192.0.2.10', 'port' => 80,
+            'username' => 'admin', 'password' => 'secret', 'status' => 'online',
+        ]);
+        $serverTerminal = Terminal::create([
+            'name' => 'Core Server Room', 'ip' => '192.0.2.11', 'port' => 80,
+            'username' => 'admin', 'password' => 'secret', 'status' => 'online',
+        ]);
+        $upsDoor = Door::create([
+            'name' => 'UPS Room Door', 'code' => 'D-UPS', 'terminal_id' => $other->id,
+            'door_no' => 4, 'plan_template_no' => '1', 'is_active' => true,
+        ]);
+
+        AccessEvent::create([
+            'event_key' => 'EVT-SRV-1', 'terminal_id' => $serverTerminal->id,
+            'occurred_at' => now(), 'person_name' => 'Admin', 'employee_no' => 'EMP-1',
+            'major' => 5, 'minor' => 38, 'raw_payload' => ['doorNo' => 1],
+        ]);
+        AccessEvent::create([
+            'event_key' => 'EVT-UPS-1', 'terminal_id' => $other->id,
+            'occurred_at' => now(), 'person_name' => 'Admin', 'employee_no' => 'EMP-1',
+            'major' => 5, 'minor' => 38, 'raw_payload' => ['doorNo' => $upsDoor->door_no],
+        ]);
+
+        $this->actingAs($director)
+            ->get(route('dashboard.executive'))
+            ->assertOk()
+            ->assertViewHas('serverRoomEntries', 1)
+            ->assertViewHas('upsRoomEntries', 1);
     }
 }

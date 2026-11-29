@@ -157,6 +157,7 @@ Route::middleware(['auth', 'auth.session', EnsureAccountReady::class])->group(fu
         Route::get('users/{personnel}/photo', [AccessUserController::class, 'photo'])->whereNumber('personnel')->name('users.photo');
         Route::post('users/{personnel}/resume', [AccessWizardController::class, 'resume'])->whereNumber('personnel')->name('users.resume');
         Route::delete('users/{personnel}/draft', [AccessUserController::class, 'discardDraft'])->whereNumber('personnel')->name('users.discard');
+        Route::put('users/{personnel}/doors', [AccessUserController::class, 'syncDoors'])->whereNumber('personnel')->name('users.doors.sync');
         Route::post('users/{personnel}/doors', [AccessUserController::class, 'grantDoors'])->whereNumber('personnel')->name('users.doors.grant');
         Route::post('users/{personnel}/doors/revoke', [AccessUserController::class, 'revokeDoors'])->whereNumber('personnel')->name('users.doors.revoke');
         Route::post('users/{personnel}/sync', [AccessUserController::class, 'sync'])->whereNumber('personnel')->name('users.sync');

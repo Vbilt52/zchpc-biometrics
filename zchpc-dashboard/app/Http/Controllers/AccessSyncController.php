@@ -9,6 +9,7 @@ use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Services\DoorAccessService;
+use App\Services\PendingTerminalSyncService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -17,7 +18,15 @@ use Illuminate\View\View;
 
 class AccessSyncController extends Controller
 {
-    public function __construct(private readonly DoorAccessService $access) {}
+    public function __construct(
+        private readonly DoorAccessService $access,
+        private readonly ?PendingTerminalSyncService $syncs = null,
+    ) {}
+
+    private function syncs(): PendingTerminalSyncService
+    {
+        return $this->syncs ?? app(PendingTerminalSyncService::class);
+    }
 
     public function index(): View
     {
@@ -75,14 +84,35 @@ class AccessSyncController extends Controller
 
             PendingTerminalSync::query()->update(['next_attempt_at' => now()]);
             FingerprintSync::where('status', 'pending')->update(['next_attempt_at' => now()]);
-            ProcessAccessSyncJob::dispatch();
+            $result = $this->syncs()->processDue(15);
+            $remaining = PendingTerminalSync::query()->count();
 
-            return back()->with('success', 'Retrying '.$count.' profile update(s) and '.$fingerprints.' fingerprint transfer(s). Each remains pending until the destination confirms it.');
+            if ($remaining > 0 || $fingerprints > 0) {
+                ProcessAccessSyncJob::dispatch();
+            }
+
+            return back()->with('success', 'Retried pending controller writes: '.$result['synced'].' confirmed, '.$remaining.' profile update(s) and '.$fingerprints.' fingerprint transfer(s) still pending.');
         }
 
         $ids = $validated['scope'] === 'all'
             ? Personnel::query()->onboarded()->pluck('id')->all()
             : array_map('intval', $validated['ids'] ?? []);
+
+        if ($validated['scope'] === 'selected' && count($ids) <= 5) {
+            $synced = 0;
+            $pending = 0;
+            foreach (Personnel::query()->onboarded()->whereIn('id', $ids)->get() as $person) {
+                $res = $this->access->syncPersonnel($person, $request->user());
+                $synced += $res['synced'];
+                $pending += $res['pending'];
+            }
+
+            if ($synced === 0 && $pending === 0) {
+                return back()->with('success', 'Nothing to synchronize: those people have no controller assignments or door grants.');
+            }
+
+            return back()->with('success', 'Synchronization attempted: '.$synced.' controller assignment(s) confirmed, '.$pending.' pending.');
+        }
 
         $queued = $this->access->queueBatch($ids);
 

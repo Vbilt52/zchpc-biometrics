@@ -2,15 +2,21 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\AccessGroup;
 use App\Models\DeviceSyncEvent;
 use App\Models\Door;
+use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\User;
+use App\Services\DeviceHealthService;
 use App\Services\DoorAccessService;
+use App\Services\NetworkReachability;
 use App\Services\PendingTerminalSyncService;
+use App\Services\TerminalPersonImportService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Queue;
 use Mockery;
 use Shaykhnazar\HikvisionIsapi\Client\DeviceManager;
 use Shaykhnazar\HikvisionIsapi\Client\HikvisionClient;
@@ -76,13 +82,24 @@ class AccessDoorPermissionTest extends TestCase
             $client->shouldReceive('post')
                 ->with('/ISAPI/AccessControl/UserInfo/Search', Mockery::type('array'))
                 ->andReturnUsing(function (string $path, array $payload) use ($terminal): array {
-                    $id = $payload['UserInfoSearchCond']['EmployeeNoList'][0]['employeeNo'];
-                    $record = $this->deviceRecords[$terminal->id][$id] ?? null;
+                    $cond = $payload['UserInfoSearchCond'] ?? [];
+                    if (isset($cond['EmployeeNoList'][0]['employeeNo'])) {
+                        $id = $cond['EmployeeNoList'][0]['employeeNo'];
+                        $record = $this->deviceRecords[$terminal->id][$id] ?? null;
+
+                        return ['UserInfoSearch' => [
+                            'responseStatusStrg' => $record ? 'OK' : 'NO MATCH',
+                            'totalMatches' => $record ? 1 : 0,
+                            'UserInfo' => $record ? [$record] : [],
+                        ]];
+                    }
+
+                    $all = array_values($this->deviceRecords[$terminal->id] ?? []);
 
                     return ['UserInfoSearch' => [
-                        'responseStatusStrg' => $record ? 'OK' : 'NO MATCH',
-                        'totalMatches' => $record ? 1 : 0,
-                        'UserInfo' => $record ? [$record] : [],
+                        'responseStatusStrg' => $all !== [] ? 'OK' : 'NO MATCH',
+                        'totalMatches' => count($all),
+                        'UserInfo' => $all,
                     ]];
                 });
 
@@ -100,6 +117,7 @@ class AccessDoorPermissionTest extends TestCase
         $this->app->instance(DeviceManager::class, $manager);
         $this->app->forgetInstance(PendingTerminalSyncService::class);
         $this->app->forgetInstance(DoorAccessService::class);
+        $this->app->forgetInstance(TerminalPersonImportService::class);
     }
 
     private function write(Terminal $terminal, array $payload): array
@@ -271,5 +289,267 @@ class AccessDoorPermissionTest extends TestCase
 
         auth()->logout();
         $this->get(route('access.index'))->assertRedirect(route('login'));
+    }
+
+    public function test_imported_terminal_person_receives_door_grant_and_can_add_or_remove_other_doors(): void
+    {
+        $admin = User::factory()->create();
+        $main = $this->terminal('Main Entrance');
+        $server = $this->terminal('Server Room');
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+        $serverDoor = $this->door($server, 1, 'Server Room');
+
+        // Person added directly on Main Entrance without validity dates (Valid.enable = false).
+        $this->deviceRecords[$main->id]['EMP-900'] = [
+            'employeeNo' => 'EMP-900',
+            'name' => 'Terminal Added User',
+            'userType' => 'normal',
+            'Valid' => ['enable' => false],
+            'doorRight' => '1',
+            'RightPlan' => [['doorNo' => 1, 'planTemplateNo' => '1']],
+        ];
+
+        $this->connect([$main, $server]);
+
+        // Import from Main Entrance via the Access module redirect.
+        $this->actingAs($admin)
+            ->post(route('personnel.import', $main), ['redirect_to' => 'access'])
+            ->assertRedirect(route('access.index'))
+            ->assertSessionHas('success');
+
+        $person = Personnel::where('employee_no', 'EMP-900')->firstOrFail();
+        $this->assertNotNull($person->begin_time);
+        $this->assertNotNull($person->end_time);
+        $this->assertSame([$mainDoor->id], $person->doors()->pluck('doors.id')->all());
+
+        $this->actingAs($admin)->get(route('access.index'))->assertOk()->assertSee('Import from Device');
+        $this->actingAs($admin)->get(route('access.users.show', $person))->assertOk()->assertSee('Save &amp; sync door permissions', false);
+        $this->actingAs($admin)->get(route('personnel.show', $person))->assertOk()->assertSee('Add / Remove Door Permissions');
+
+        // Add Server Room while keeping Main Entrance, via unified sync endpoint.
+        $this->actingAs($admin)
+            ->put(route('access.users.doors.sync', $person), [
+                'door_ids' => [$mainDoor->id, $serverDoor->id],
+            ])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertEqualsCanonicalizing([$mainDoor->id, $serverDoor->id], $person->doors()->pluck('doors.id')->all());
+        $this->assertSame('normal', $this->deviceRecords[$server->id]['EMP-900']['userType']);
+        $this->assertSame('1', $this->deviceRecords[$server->id]['EMP-900']['doorRight']);
+        $this->assertSame('confirmed', $person->terminals()->whereKey($server->id)->first()->pivot->sync_status);
+
+        // Remove Main Entrance while keeping Server Room.
+        $this->actingAs($admin)
+            ->put(route('access.users.doors.sync', $person), [
+                'door_ids' => [$serverDoor->id],
+            ])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertSame([$serverDoor->id], $person->doors()->pluck('doors.id')->all());
+        $this->assertSame('blackList', $this->deviceRecords[$main->id]['EMP-900']['userType']);
+        $this->assertFalse((bool) $person->terminals()->whereKey($main->id)->first()->pivot->access_allowed);
+        $this->assertTrue((bool) $person->terminals()->whereKey($server->id)->first()->pivot->access_allowed);
+    }
+
+    public function test_editing_devices_in_personnel_module_syncs_door_grants_and_controllers(): void
+    {
+        $admin = User::factory()->create();
+        $main = $this->terminal('Main Entrance');
+        $server = $this->terminal('Server Room');
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+        $serverDoor = $this->door($server, 1, 'Server Room');
+
+        $person = $this->person(['access_group_id' => AccessGroup::first()->id]);
+        $person->doors()->attach($mainDoor->id, ['granted_at' => now()]);
+        $person->terminals()->attach($main->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+        $this->deviceRecords[$main->id]['EMP-01'] = ['employeeNo' => 'EMP-01', 'name' => 'Prince', 'userType' => 'normal'];
+
+        $this->connect([$main, $server]);
+
+        // Uncheck Main Entrance and check Server Room via PersonnelController::update.
+        $this->actingAs($admin)->put(route('personnel.update', $person), [
+            'employee_no' => $person->employee_no,
+            'name' => 'Prince',
+            'user_type' => 'normal',
+            'valid_enabled' => '1',
+            'begin_time' => '2026-10-01T08:00',
+            'end_time' => '2027-10-01T18:00',
+            'access_group_id' => $person->access_group_id,
+            'door_right' => '1',
+            'terminal_ids' => [$server->id],
+        ])->assertRedirect(route('personnel.index'))->assertSessionHasNoErrors();
+
+        $this->assertSame([$serverDoor->id], $person->doors()->pluck('doors.id')->all());
+        $this->assertSame('normal', $this->deviceRecords[$server->id]['EMP-01']['userType']);
+        $this->assertSame('1', $this->deviceRecords[$server->id]['EMP-01']['doorRight']);
+        $this->assertSame('blackList', $this->deviceRecords[$main->id]['EMP-01']['userType']);
+        $this->assertDatabaseCount('pending_terminal_syncs', 0);
+    }
+
+    public function test_access_sync_controller_retries_pending_and_selected_users_immediately(): void
+    {
+        $admin = User::factory()->create();
+        $terminal = $this->terminal('Server Room');
+        $door = $this->door($terminal, 1, 'Server Room');
+        $person = $this->person();
+
+        $this->connect([], [$terminal]);
+        $this->app->make(DoorAccessService::class)->grant($person, [$door->id], $admin);
+        $this->assertDatabaseCount('pending_terminal_syncs', 1);
+
+        // Controller comes back online; retrying pending from AccessSyncController confirms immediately.
+        $this->connect([$terminal]);
+        $this->actingAs($admin)
+            ->post(route('access.sync.store'), ['scope' => 'pending'])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertDatabaseCount('pending_terminal_syncs', 0);
+        $this->assertSame('confirmed', $person->terminals()->whereKey($terminal->id)->first()->pivot->sync_status);
+        $this->assertSame('normal', $this->deviceRecords[$terminal->id]['EMP-01']['userType']);
+    }
+
+    /**
+     * Full E2E: grant → device write → read-back confirms RightPlan, doorRight, userType, and validity.
+     * This exercises the complete verification path in writeCurrentAssignment().
+     */
+    public function test_grant_writes_and_device_read_back_confirms_all_access_fields(): void
+    {
+        $admin = User::factory()->create();
+        $terminal = $this->terminal('Main Entrance');
+        $doorA = $this->door($terminal, 1, 'Reception');
+        $doorB = $this->door($terminal, 2, 'Side Gate');
+        $person = $this->person(['employee_no' => 'EMP-999']);
+
+        $this->connect([$terminal]);
+        $access = $this->app->make(DoorAccessService::class);
+
+        // Grant the first door and confirm device received the correct payload.
+        $result = $access->grant($person, [$doorA->id], $admin);
+        $this->assertSame(1, $result['synced']);
+        $this->assertSame(0, $result['pending']);
+
+        $record = $this->deviceRecords[$terminal->id]['EMP-999'];
+        $this->assertSame('normal', $record['userType'], 'Device must confirm userType=normal after grant.');
+        $this->assertSame('1', $record['doorRight'], 'Device must echo back the correct doorRight channel.');
+        $this->assertSame([['doorNo' => 1, 'planTemplateNo' => '1']], $record['RightPlan'],
+            'Device must echo back the correct RightPlan entry.');
+        $this->assertTrue($record['Valid']['enable'], 'Device must echo Valid.enable=true after grant.');
+        $this->assertSame('confirmed', $person->terminals()->whereKey($terminal->id)->first()->pivot->sync_status,
+            'personnel_terminals.sync_status must be confirmed after successful write+read-back.');
+
+        // Grant the second door: device must now show both channels.
+        $access->grant($person, [$doorB->id], $admin);
+        $record = $this->deviceRecords[$terminal->id]['EMP-999'];
+        $this->assertSame('1,2', $record['doorRight'], 'Both door channels must be echoed after second grant.');
+        $this->assertEqualsCanonicalizing([1, 2], array_column($record['RightPlan'], 'doorNo'),
+            'RightPlan must list both door numbers.');
+
+        // Revoke door A: device must show only door B remaining.
+        $access->revoke($person, [$doorA->id], $admin);
+        $record = $this->deviceRecords[$terminal->id]['EMP-999'];
+        $this->assertSame('2', $record['doorRight'], 'Only remaining door channel should be echoed after partial revoke.');
+        $this->assertSame([2], array_column($record['RightPlan'], 'doorNo'));
+
+        // Revoke all: device user must be blacklisted, controller row access_allowed=false.
+        $access->revoke($person, [$doorB->id], $admin);
+        $record = $this->deviceRecords[$terminal->id]['EMP-999'];
+        $this->assertSame('blackList', $record['userType'], 'Full revoke must set userType=blackList on device.');
+        $this->assertFalse((bool) $person->terminals()->whereKey($terminal->id)->first()->pivot->access_allowed,
+            'access_allowed must be false after all doors revoked.');
+        $this->assertSame(0, $person->doors()->count(), 'No door grants must remain after full revoke.');
+    }
+
+    /**
+     * syncDoors (PUT /access/users/{person}/doors): adding and removing doors in a single call
+     * must write exactly the reconciled set to the device and confirm sync_status=confirmed.
+     */
+    public function test_sync_doors_reconciles_adds_and_removes_in_one_call(): void
+    {
+        $admin = User::factory()->create();
+        $main = $this->terminal('Main Entrance');
+        $server = $this->terminal('Server Room');
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+        $serverDoor = $this->door($server, 1, 'Server Room');
+        $person = $this->person(['employee_no' => 'EMP-500']);
+
+        $this->connect([$main, $server]);
+        $access = $this->app->make(DoorAccessService::class);
+
+        // Start with Main Entrance only.
+        $access->grant($person, [$mainDoor->id], $admin);
+        $this->assertSame('confirmed', $person->terminals()->whereKey($main->id)->first()->pivot->sync_status);
+
+        // Via syncDoors: swap to Server Room only (removes Main, adds Server).
+        // Both affected controllers (Main revoke + Server grant) must be confirmed in-line.
+        $result = $access->syncDoors($person, [$serverDoor->id], $admin);
+        $this->assertSame(2, $result['synced'], 'Both controllers (revoke Main + grant Server) must be confirmed immediately.');
+        $this->assertSame(0, $result['pending']);
+
+        // Server Room device record confirmed with correct access.
+        $serverRecord = $this->deviceRecords[$server->id]['EMP-500'];
+        $this->assertSame('normal', $serverRecord['userType']);
+        $this->assertSame('1', $serverRecord['doorRight']);
+        $this->assertSame([['doorNo' => 1, 'planTemplateNo' => '1']], $serverRecord['RightPlan']);
+        $this->assertSame('confirmed', $person->terminals()->whereKey($server->id)->first()->pivot->sync_status);
+
+        // Main Entrance must have been revoked on the device (blackList).
+        $mainRecord = $this->deviceRecords[$main->id]['EMP-500'];
+        $this->assertSame('blackList', $mainRecord['userType'], 'Main Entrance must be revoked on device after syncDoors removes it.');
+        $this->assertFalse((bool) $person->terminals()->whereKey($main->id)->first()->pivot->access_allowed);
+
+        // Door grants reconciled correctly.
+        $this->assertSame([$serverDoor->id], $person->doors()->pluck('doors.id')->all());
+    }
+
+    public function test_pending_sync_automatically_dispatches_and_confirms_when_terminal_comes_online(): void
+    {
+        config(['queue.default' => 'database']);
+        Queue::fake();
+
+        $admin = User::factory()->create();
+        $terminal = $this->terminal('Server Room', 'offline');
+        $door = $this->door($terminal, 1, 'Server Room');
+        $person = $this->person(['employee_no' => 'EMP-777']);
+
+        $this->connect([], [$terminal]);
+        $result = $this->app->make(DoorAccessService::class)->grant($person, [$door->id], $admin);
+
+        $this->assertSame(0, $result['synced']);
+        $this->assertSame(1, $result['pending']);
+        Queue::assertPushed(ProcessAccessSyncJob::class);
+
+        // Simulate exponential backoff pushing next_attempt_at into the future.
+        PendingTerminalSync::query()->update(['next_attempt_at' => now()->addMinutes(10)]);
+
+        // Terminal comes back online and health check detects the transition.
+        $this->connect([$terminal]);
+        $client = $this->app->make(DeviceManager::class)->device($terminal->name);
+        $client->shouldReceive('get')
+            ->with('/ISAPI/System/deviceInfo')
+            ->andReturn(['DeviceInfo' => ['model' => 'DS-K1T341AMF']]);
+
+        $reachability = Mockery::mock(NetworkReachability::class);
+        $reachability->shouldReceive('probe')->andReturn(['reachable' => true, 'latency_ms' => 5, 'error' => null]);
+        $this->app->instance(NetworkReachability::class, $reachability);
+
+        $healthOutcome = $this->app->make(DeviceHealthService::class)->check($terminal, 'scheduled');
+        $this->assertTrue($healthOutcome['ok']);
+
+        // Pending syncs for that terminal are immediately due and a sync job is queued.
+        $pending = PendingTerminalSync::where('terminal_id', $terminal->id)->firstOrFail();
+        $this->assertTrue($pending->next_attempt_at->lte(now()));
+        Queue::assertPushed(ProcessAccessSyncJob::class, 2);
+
+        // Running the queued job confirms access on the controller automatically.
+        (new ProcessAccessSyncJob)->handle($this->app->make(PendingTerminalSyncService::class));
+
+        $this->assertDatabaseCount('pending_terminal_syncs', 0);
+        $this->assertSame('confirmed', $person->terminals()->whereKey($terminal->id)->first()->pivot->sync_status);
+        $this->assertSame('normal', $this->deviceRecords[$terminal->id]['EMP-777']['userType']);
+        $this->assertSame('1', $this->deviceRecords[$terminal->id]['EMP-777']['doorRight']);
+        $this->assertSame([['doorNo' => 1, 'planTemplateNo' => '1']], $this->deviceRecords[$terminal->id]['EMP-777']['RightPlan']);
     }
 }
