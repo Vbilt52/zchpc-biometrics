@@ -509,7 +509,9 @@ class AccessUserController extends Controller
             return back()->withInput()->with('error', $error->getMessage());
         }
 
-        return back()->with('success', 'Door permissions updated. '.$this->syncSentence($result));
+        $flashKey = ($result['synced'] === 0 && $result['pending'] > 0) ? 'error' : 'success';
+
+        return back()->with($flashKey, 'Door permissions updated. '.$this->syncSentence($result));
     }
 
     public function grantDoors(Request $request, Personnel $personnel): RedirectResponse

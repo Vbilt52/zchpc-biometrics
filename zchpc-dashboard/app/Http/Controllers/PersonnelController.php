@@ -605,8 +605,10 @@ class PersonnelController extends Controller
     public function sync(Request $request, Personnel $personnel): RedirectResponse
     {
         $result = $this->pendingSyncs->retry($personnel);
-        $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($personnel->refresh());
-        if ($queuedFingerprints > 0) {
+        $fpSync = app(FingerprintSyncService::class);
+        $queuedFingerprints = $fpSync->queueMissingForPerson($personnel->refresh());
+        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($personnel)['pending'] : 0;
+        if ($fpPending > 0) {
             ProcessAccessSyncJob::dispatch();
         }
 

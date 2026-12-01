@@ -159,6 +159,72 @@ class FingerprintSyncService
             ?: ['confirmed' => 0, 'pending' => 0, 'cancelled' => 0];
     }
 
+    /**
+     * Attempt pending fingerprint transfers for a single person immediately
+     * (used right after granting door/device access so templates reach online
+     * terminals in the same request rather than waiting for the scheduler).
+     *
+     * @return array{confirmed: int, pending: int, cancelled: int}
+     */
+    public function processForPerson(Personnel $person): array
+    {
+        $counts = ['confirmed' => 0, 'pending' => 0, 'cancelled' => 0];
+
+        $tasks = FingerprintSync::where('personnel_id', $person->id)
+            ->where('status', 'pending')
+            ->where('next_attempt_at', '<=', now())
+            ->orderBy('id')
+            ->get();
+
+        if ($tasks->isEmpty()) {
+            return $counts;
+        }
+
+        $lock = Cache::lock('person-access:'.$person->id, 600);
+        if (! $lock->get()) {
+            $counts['pending'] = $tasks->count();
+
+            return $counts;
+        }
+
+        try {
+            foreach ($tasks as $task) {
+                $task->refresh();
+                if ($task->status !== 'pending') {
+                    continue;
+                }
+                $source = $task->sourceTerminal;
+                $target = $task->terminal;
+                // Only attempt inline when both terminals are currently online;
+                // offline terminals stay queued without burning a request timeout.
+                if (! $source?->isOnline() || ! $target?->isOnline()) {
+                    $counts['pending']++;
+
+                    continue;
+                }
+                $this->process($task);
+                $counts[$task->fresh()->status]++;
+            }
+        } finally {
+            $lock->release();
+        }
+
+        return $counts;
+    }
+
+    /** Cancel any pending fingerprint transfer when access to a terminal is revoked. */
+    public function cancelForTerminal(Personnel $person, Terminal $terminal): void
+    {
+        FingerprintSync::where('personnel_id', $person->id)
+            ->where('terminal_id', $terminal->id)
+            ->where('status', 'pending')
+            ->update([
+                'status' => 'cancelled',
+                'message' => 'Access was revoked before fingerprint synchronization completed.',
+                'next_attempt_at' => null,
+            ]);
+    }
+
     private function runBatch(int $limit): array
     {
         $counts = ['confirmed' => 0, 'pending' => 0, 'cancelled' => 0];

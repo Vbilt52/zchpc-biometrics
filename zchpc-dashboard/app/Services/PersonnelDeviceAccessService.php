@@ -31,7 +31,7 @@ class PersonnelDeviceAccessService
     /** Save the desired permissions before contacting hardware, so failures are durable. */
     public function save(Personnel $person, array $attributes, array $selected): array
     {
-        return Cache::lock('person-access:'.$person->id, 600)->block(3, function () use ($person, $attributes, $selected): array {
+        $result = Cache::lock('person-access:'.$person->id, 600)->block(3, function () use ($person, $attributes, $selected): array {
             $person->refresh();
             $this->assertNotRemoved($person);
             if (isset($attributes['employee_no']) && $attributes['employee_no'] !== $person->employee_no && $person->terminals()->exists()) {
@@ -46,19 +46,25 @@ class PersonnelDeviceAccessService
                     $allowed = in_array($terminal->id, $selectedIds, true);
                     $person->terminals()->syncWithoutDetaching([$terminal->id => ['access_allowed' => $allowed, 'sync_status' => 'pending']]);
                     $this->syncTerminalDoors($person, $terminal, $allowed, $channels);
+                    if (! $allowed) {
+                        app(FingerprintSyncService::class)->cancelForTerminal($person, $terminal);
+                    }
                     $this->queue($person, $terminal, 'Waiting for device confirmation.');
                 }
             });
 
-            $result = $this->attemptPerson($person);
-
-            $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($person->refresh());
-            if ($queuedFingerprints > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
-                ProcessAccessSyncJob::dispatch();
-            }
-
-            return $result;
+            return $this->attemptPerson($person);
         });
+
+        $fpSync = app(FingerprintSyncService::class);
+        $queuedFingerprints = $fpSync->queueMissingForPerson($person->refresh());
+        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($person)['pending'] : 0;
+
+        if ($fpPending > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
+            ProcessAccessSyncJob::dispatch();
+        }
+
+        return $result;
     }
 
     /**

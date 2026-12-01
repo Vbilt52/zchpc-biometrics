@@ -268,9 +268,11 @@ class DoorAccessService
         $this->queueAssignments($personnel);
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
-        $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($personnel->refresh());
+        $fpSync = app(FingerprintSyncService::class);
+        $queuedFingerprints = $fpSync->queueMissingForPerson($personnel->refresh());
+        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($personnel)['pending'] : 0;
 
-        if ($queuedFingerprints > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
+        if ($fpPending > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
             ProcessAccessSyncJob::dispatch();
         }
 
@@ -442,12 +444,13 @@ class DoorAccessService
         }
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
-        $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($personnel->refresh());
+        $fpSync = app(FingerprintSyncService::class);
+        $queuedFingerprints = $fpSync->queueMissingForPerson($personnel->refresh());
+        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($personnel)['pending'] : 0;
 
-        // Any controller that could not be reached inline is already in
-        // pending_terminal_syncs (and any missing fingerprint copies are queued).
-        // Dispatch the background job now so they are processed immediately.
-        if ($result['pending'] > 0 || $queuedFingerprints > 0) {
+        // Any controller write or fingerprint copy that remains pending is
+        // dispatched to the background worker immediately.
+        if ($result['pending'] > 0 || $fpPending > 0) {
             ProcessAccessSyncJob::dispatch();
         }
 
@@ -497,6 +500,10 @@ class DoorAccessService
                 ]);
             } elseif ((bool) $pivot->pivot->access_allowed !== $desired) {
                 $personnel->terminals()->updateExistingPivot($terminal->id, ['access_allowed' => $desired]);
+            }
+
+            if (! $desired) {
+                app(FingerprintSyncService::class)->cancelForTerminal($personnel, $terminal);
             }
 
             $this->credentials->queue(
