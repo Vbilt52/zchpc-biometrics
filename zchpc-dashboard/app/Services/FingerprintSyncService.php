@@ -32,6 +32,102 @@ class FingerprintSyncService
         ]);
     }
 
+    /**
+     * Queue fingerprint template transfers to every authorized terminal that does
+     * not yet hold a verified fingerprint for this person, using a terminal
+     * where their fingerprint is already verified as the source.
+     */
+    public function queueMissingForPerson(Personnel $person): int
+    {
+        if (! $person->isActive() || $person->isDraft()) {
+            return 0;
+        }
+
+        $person->loadMissing(['terminals', 'fingerprintInventories.terminal', 'fingerprintEnrollments.terminal']);
+
+        $sourceTerminal = null;
+        $sourceNumber = null;
+
+        foreach ($person->fingerprintInventories as $inventory) {
+            if ($inventory->terminal
+                && $inventory->terminal->supports('fingerprint_enrollment')
+                && $inventory->slotNumbers() !== []
+            ) {
+                $candidateNumber = $inventory->device_employee_no ?: $person->employee_no;
+                if (PersonnelDeviceIdentity::resolve($inventory->terminal, $candidateNumber)?->id === $person->id) {
+                    $sourceTerminal = $inventory->terminal;
+                    $sourceNumber = $candidateNumber;
+                    break;
+                }
+            }
+        }
+
+        if ($sourceTerminal === null) {
+            foreach ($person->confirmedFingerprints() as $enrollment) {
+                $terminal = $enrollment->terminal;
+                if ($terminal && $terminal->supports('fingerprint_enrollment')) {
+                    $candidateNumber = $person->employee_no;
+                    if (PersonnelDeviceIdentity::resolve($terminal, $candidateNumber)?->id === $person->id) {
+                        $sourceTerminal = $terminal;
+                        $sourceNumber = $candidateNumber;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if ($sourceTerminal === null || $sourceNumber === null) {
+            return 0;
+        }
+
+        $existingInventoryTerminalIds = $person->fingerprintInventories
+            ->filter(fn ($inv): bool => $inv->slotNumbers() !== [])
+            ->pluck('terminal_id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+
+        $confirmedSyncTerminalIds = FingerprintSync::query()
+            ->where('personnel_id', $person->id)
+            ->where('status', 'confirmed')
+            ->pluck('terminal_id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+
+        $authorizedTerminalIds = $person->effectiveDoors()
+            ->pluck('terminal_id')
+            ->filter()
+            ->map(fn ($id): int => (int) $id)
+            ->unique()
+            ->all();
+
+        $queued = 0;
+
+        foreach ($person->terminals as $target) {
+            if (! (bool) $target->pivot->access_allowed) {
+                continue;
+            }
+            if ((int) $target->id === (int) $sourceTerminal->id) {
+                continue;
+            }
+            if (! $target->supports('fingerprint_enrollment')) {
+                continue;
+            }
+            if (! in_array((int) $target->id, $authorizedTerminalIds, true)) {
+                continue;
+            }
+            if (in_array((int) $target->id, $existingInventoryTerminalIds, true)
+                || in_array((int) $target->id, $confirmedSyncTerminalIds, true)
+            ) {
+                continue;
+            }
+
+            $this->queue($person, $sourceTerminal, $sourceNumber, $target);
+            $queued++;
+        }
+
+        return $queued;
+    }
+
     public function processDue(int $limit = 20): array
     {
         return Cache::lock('fingerprint-sync-batch', 600)->get(fn () => $this->runBatch($limit))

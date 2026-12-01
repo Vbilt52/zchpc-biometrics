@@ -266,7 +266,7 @@
                     </div>
                 @endif
 
-                @include('access.partials.door-tree', ['doors' => $availableDoors, 'selectedDoorIds' => $grantedDoorIds])
+                @include('access.partials.door-tree', ['doors' => $availableDoors, 'selectedDoorIds' => $grantedDoorIds ?? $grantedDoors->pluck('id')->map(fn ($id): int => (int) $id)->all()])
                 @error('door_ids')<p class="form-error">{{ $message }}</p>@enderror
 
                 <div class="form-grid" style="margin-top:.75rem;">

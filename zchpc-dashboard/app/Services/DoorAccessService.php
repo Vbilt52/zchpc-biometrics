@@ -415,12 +415,12 @@ class DoorAccessService
         }
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
+        $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($personnel->refresh());
 
         // Any controller that could not be reached inline is already in
-        // pending_terminal_syncs. Dispatch the background job now so it is
-        // attempted again as soon as a queue worker is free, rather than
-        // waiting for the next scheduler tick (up to one minute away).
-        if ($result['pending'] > 0) {
+        // pending_terminal_syncs (and any missing fingerprint copies are queued).
+        // Dispatch the background job now so they are processed immediately.
+        if ($result['pending'] > 0 || $queuedFingerprints > 0) {
             ProcessAccessSyncJob::dispatch();
         }
 

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\DeviceSyncEvent;
 use App\Models\Door;
 use App\Models\PendingTerminalSync;
@@ -49,7 +50,14 @@ class PersonnelDeviceAccessService
                 }
             });
 
-            return $this->attemptPerson($person);
+            $result = $this->attemptPerson($person);
+
+            $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($person->refresh());
+            if ($queuedFingerprints > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
+                ProcessAccessSyncJob::dispatch();
+            }
+
+            return $result;
         });
     }
 
@@ -126,7 +134,14 @@ class PersonnelDeviceAccessService
                 }
             }
 
-            return $this->attemptPerson($person);
+            $result = $this->attemptPerson($person);
+
+            $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($person->refresh());
+            if ($queuedFingerprints > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
+                ProcessAccessSyncJob::dispatch();
+            }
+
+            return $result;
         });
     }
 

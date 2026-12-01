@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Services\FingerprintSyncService;
 use App\Services\PendingTerminalSyncService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -28,8 +29,10 @@ class ProcessAccessSyncJob implements ShouldQueue
         $this->onQueue((string) config('access.sync.queue', 'default'));
     }
 
-    public function handle(PendingTerminalSyncService $syncs): void
+    public function handle(PendingTerminalSyncService $syncs, ?FingerprintSyncService $fingerprintSyncs = null): void
     {
-        $syncs->processDue($this->limit ?? (int) config('access.sync.batch_limit', 25));
+        $limit = $this->limit ?? (int) config('access.sync.batch_limit', 25);
+        $syncs->processDue($limit);
+        ($fingerprintSyncs ?? app(FingerprintSyncService::class))->processDue($limit);
     }
 }

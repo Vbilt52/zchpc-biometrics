@@ -3,9 +3,12 @@
 namespace Tests\Feature;
 
 use App\Jobs\ProcessAccessSyncJob;
+use App\Models\AccessAuditLog;
+use App\Models\AccessEvent;
 use App\Models\AccessGroup;
 use App\Models\DeviceSyncEvent;
 use App\Models\Door;
+use App\Models\FingerprintInventory;
 use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -551,5 +554,75 @@ class AccessDoorPermissionTest extends TestCase
         $this->assertSame('normal', $this->deviceRecords[$terminal->id]['EMP-777']['userType']);
         $this->assertSame('1', $this->deviceRecords[$terminal->id]['EMP-777']['doorRight']);
         $this->assertSame([['doorNo' => 1, 'planTemplateNo' => '1']], $this->deviceRecords[$terminal->id]['EMP-777']['RightPlan']);
+    }
+
+    public function test_granting_other_doors_queues_fingerprint_transfers_and_access_show_renders_with_full_history(): void
+    {
+        config(['queue.default' => 'database']);
+        Queue::fake();
+
+        $admin = User::factory()->create();
+        $ups = $this->terminal('UPS Room');
+        $main = $this->terminal('Main Entrance');
+        $upsDoor = $this->door($ups, 1, 'UPS Room');
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+
+        $person = $this->person(['employee_no' => 'HPC855', 'name' => 'Prince Sikwehle']);
+        $person->doors()->attach($upsDoor->id, ['granted_at' => now()]);
+        $person->terminals()->attach($ups->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+
+        FingerprintInventory::create([
+            'personnel_id' => $person->id,
+            'terminal_id' => $ups->id,
+            'device_employee_no' => 'HPC855',
+            'slots' => [1],
+            'checked_at' => now(),
+        ]);
+
+        AccessEvent::create([
+            'event_key' => 'EVT-HPC855-1',
+            'terminal_id' => $ups->id,
+            'employee_no' => 'HPC855',
+            'person_name' => 'Prince Sikwehle',
+            'occurred_at' => now(),
+            'major' => 5,
+            'minor' => 38,
+            'raw_payload' => ['doorNo' => 1],
+        ]);
+
+        AccessAuditLog::create([
+            'action' => 'permission_granted',
+            'outcome' => 'success',
+            'description' => 'Granted UPS Room',
+            'subject_type' => 'personnel',
+            'subject_id' => $person->id,
+            'user_id' => $admin->id,
+            'user_name' => $admin->name,
+        ]);
+
+        $this->connect([$ups, $main]);
+
+        $this->actingAs($admin)
+            ->put(route('access.users.doors.sync', $person), [
+                'door_ids' => [$upsDoor->id, $mainDoor->id],
+            ])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertDatabaseHas('fingerprint_syncs', [
+            'personnel_id' => $person->id,
+            'terminal_id' => $main->id,
+            'source_terminal_id' => $ups->id,
+            'source_employee_no' => 'HPC855',
+            'status' => 'pending',
+        ]);
+        Queue::assertPushed(ProcessAccessSyncJob::class);
+
+        $this->actingAs($admin)
+            ->get(route('access.users.show', $person))
+            ->assertOk()
+            ->assertSee('Prince Sikwehle')
+            ->assertSee('Main Entrance')
+            ->assertSee('UPS Room');
     }
 }
