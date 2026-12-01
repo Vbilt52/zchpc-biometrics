@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\AccessAuditLog;
 use App\Models\AccessGroup;
 use App\Models\Personnel;
@@ -9,8 +10,8 @@ use App\Models\Terminal;
 use App\Rules\PersonnelRules;
 use App\Services\AccessAuditLogger;
 use App\Services\DeviceActivityLogger;
+use App\Services\FingerprintSyncService;
 use App\Services\PendingTerminalSyncService;
-use App\Services\PersonnelDeviceIdentity;
 use App\Services\TerminalPersonImportService;
 use App\Support\PersonnelListState;
 use Carbon\Carbon;
@@ -604,6 +605,10 @@ class PersonnelController extends Controller
     public function sync(Request $request, Personnel $personnel): RedirectResponse
     {
         $result = $this->pendingSyncs->retry($personnel);
+        $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($personnel->refresh());
+        if ($queuedFingerprints > 0) {
+            ProcessAccessSyncJob::dispatch();
+        }
 
         return back()->with('success', "Existing assignments refreshed: {$result['synced']} device(s) confirmed; {$result['pending']} pending.");
     }
@@ -612,10 +617,18 @@ class PersonnelController extends Controller
     {
         $confirmed = 0;
         $pending = 0;
+        $queuedFingerprints = 0;
+        $fpSync = app(FingerprintSyncService::class);
+
         foreach (Personnel::all() as $person) {
             $result = $this->pendingSyncs->retry($person);
             $confirmed += $result['synced'];
             $pending += $result['pending'];
+            $queuedFingerprints += $fpSync->queueMissingForPerson($person->refresh());
+        }
+
+        if ($queuedFingerprints > 0) {
+            ProcessAccessSyncJob::dispatch();
         }
 
         return back()->with('success', "Existing assignments refreshed: {$confirmed} confirmed; {$pending} pending. No new device access was granted.");

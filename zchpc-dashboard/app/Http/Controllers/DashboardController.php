@@ -14,8 +14,8 @@ use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\TerminalEventSync;
+use Carbon\CarbonInterface;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\View\View;
@@ -305,7 +305,7 @@ class DashboardController extends Controller
     /**
      * Count today's granted access events matching a high-security zone by terminal or door name.
      */
-    private function zoneEntryCount(\Carbon\CarbonInterface $todayStart, string $keyword): int
+    private function zoneEntryCount(CarbonInterface $todayStart, string $keyword): int
     {
         $terminalIds = Terminal::query()
             ->where('name', 'like', '%'.$keyword.'%')

@@ -267,6 +267,11 @@ class DoorAccessService
         $this->queueAssignments($personnel);
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
+        $queuedFingerprints = app(FingerprintSyncService::class)->queueMissingForPerson($personnel->refresh());
+
+        if ($queuedFingerprints > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
+            ProcessAccessSyncJob::dispatch();
+        }
 
         return ['terminals' => $personnel->terminals()->get()->all(), ...$result];
     }
