@@ -13,7 +13,9 @@ class SyncFingerprints extends Command
 
     public function handle(FingerprintSyncService $service): int
     {
-        $this->info(json_encode($service->processDue((int) $this->option('limit'))));
+        $queued = $service->queueAllMissing();
+        $result = $service->processDue((int) $this->option('limit'));
+        $this->info(json_encode(['queued' => $queued, ...$result]));
 
         return self::SUCCESS;
     }

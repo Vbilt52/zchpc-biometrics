@@ -9,12 +9,14 @@ use App\Models\AccessGroup;
 use App\Models\DeviceSyncEvent;
 use App\Models\Door;
 use App\Models\FingerprintInventory;
+use App\Models\FingerprintSync;
 use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\User;
 use App\Services\DeviceHealthService;
 use App\Services\DoorAccessService;
+use App\Services\FingerprintSyncService;
 use App\Services\NetworkReachability;
 use App\Services\PendingTerminalSyncService;
 use App\Services\TerminalPersonImportService;
@@ -623,6 +625,53 @@ class AccessDoorPermissionTest extends TestCase
             ->assertOk()
             ->assertSee('Prince Sikwehle')
             ->assertSee('Main Entrance')
-            ->assertSee('UPS Room');
+            ->assertSee('UPS Room')
+            ->assertSee('Fingerprint sync pending');
+    }
+
+    public function test_queue_all_missing_queues_fingerprint_transfers_for_existing_confirmed_users_and_surfaces_warning(): void
+    {
+        $ups = $this->terminal('UPS Room');
+        $main = $this->terminal('Main Entrance');
+        $upsDoor = $this->door($ups, 1, 'UPS Room');
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+
+        $person = $this->person(['employee_no' => 'HPC855', 'name' => 'Prince Sikwehle']);
+        $person->doors()->attach([$upsDoor->id => ['granted_at' => now()], $mainDoor->id => ['granted_at' => now()]]);
+        $person->terminals()->attach($ups->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+        $person->terminals()->attach($main->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+
+        FingerprintInventory::create([
+            'personnel_id' => $person->id,
+            'terminal_id' => $ups->id,
+            'device_employee_no' => 'HPC855',
+            'slots' => [1],
+            'checked_at' => now(),
+        ]);
+        FingerprintInventory::create([
+            'personnel_id' => $person->id,
+            'terminal_id' => $main->id,
+            'device_employee_no' => 'HPC855',
+            'slots' => [],
+            'checked_at' => now(),
+        ]);
+
+        // Before queuing, controllerStates must warn that Main Entrance has no fingerprint yet.
+        $states = collect($this->app->make(DoorAccessService::class)->controllerStates($person))->keyBy(fn ($s) => $s['terminal']->id);
+        $this->assertSame('Confirmed by controller', $states[$ups->id]['label']);
+        $this->assertSame('Profile confirmed · no fingerprint', $states[$main->id]['label']);
+
+        // Scheduled queueAllMissing() queues the missing transfer without manual click.
+        $queued = $this->app->make(FingerprintSyncService::class)->queueAllMissing();
+        $this->assertSame(1, $queued);
+
+        // Calling queueAllMissing() again does not reset backoff or re-queue an already pending row.
+        $future = now()->addMinutes(10)->startOfSecond();
+        FingerprintSync::where('personnel_id', $person->id)->update(['next_attempt_at' => $future]);
+        $this->assertSame(0, $this->app->make(FingerprintSyncService::class)->queueAllMissing());
+        $this->assertSame($future->toDateTimeString(), FingerprintSync::first()->next_attempt_at->toDateTimeString());
+
+        $states = collect($this->app->make(DoorAccessService::class)->controllerStates($person->refresh()))->keyBy(fn ($s) => $s['terminal']->id);
+        $this->assertSame('Fingerprint sync pending', $states[$main->id]['label']);
     }
 }

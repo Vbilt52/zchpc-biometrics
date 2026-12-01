@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Jobs\ProcessAccessSyncJob;
 use App\Models\Door;
+use App\Models\FingerprintSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\User;
@@ -366,10 +367,13 @@ class DoorAccessService
      */
     public function controllerStates(Personnel $personnel): array
     {
-        $personnel->loadMissing(['terminals', 'pendingSyncs']);
+        $personnel->loadMissing(['terminals', 'pendingSyncs', 'fingerprintInventories', 'fingerprintEnrollments']);
         $effective = $personnel->effectiveDoors()->groupBy('terminal_id');
+        $fpSyncs = FingerprintSync::where('personnel_id', $personnel->id)->get()->keyBy('terminal_id');
+        $hasVerifiedFingerprintAnywhere = $personnel->fingerprintInventories->contains(fn ($inv): bool => $inv->slotNumbers() !== [])
+            || $personnel->confirmedFingerprints()->isNotEmpty();
 
-        return Terminal::apiManaged()->orderBy('phase')->orderBy('name')->get()->map(function (Terminal $terminal) use ($personnel, $effective): array {
+        return Terminal::apiManaged()->orderBy('phase')->orderBy('name')->get()->map(function (Terminal $terminal) use ($personnel, $effective, $fpSyncs, $hasVerifiedFingerprintAnywhere): array {
             $pivot = $personnel->terminals->firstWhere('id', $terminal->id);
             $doors = $effective->get($terminal->id, collect());
             $pending = $personnel->pendingSyncs->firstWhere('terminal_id', $terminal->id);
@@ -389,6 +393,24 @@ class DoorAccessService
             }
 
             if ($pivot !== null && $pivot->pivot->sync_status === 'confirmed') {
+                $fpSync = $fpSyncs->get($terminal->id);
+                if ($fpSync !== null && $fpSync->status === 'pending') {
+                    return ['terminal' => $terminal, 'doors' => $doors, 'state' => 'fingerprint_pending',
+                        'label' => 'Fingerprint sync pending', 'tone' => 'warning',
+                        'message' => $fpSync->message];
+                }
+
+                $inventory = $personnel->fingerprintInventories->firstWhere('terminal_id', $terminal->id);
+                if ($hasVerifiedFingerprintAnywhere
+                    && $inventory !== null
+                    && $inventory->slotNumbers() === []
+                    && ($fpSync === null || $fpSync->status !== 'confirmed')
+                ) {
+                    return ['terminal' => $terminal, 'doors' => $doors, 'state' => 'no_fingerprint',
+                        'label' => 'Profile confirmed · no fingerprint', 'tone' => 'warning',
+                        'message' => 'Fingerprint has not been copied to this controller yet.'];
+                }
+
                 return ['terminal' => $terminal, 'doors' => $doors, 'state' => 'confirmed',
                     'label' => 'Confirmed by controller', 'tone' => 'success', 'message' => null];
             }

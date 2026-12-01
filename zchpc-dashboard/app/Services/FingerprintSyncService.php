@@ -86,9 +86,9 @@ class FingerprintSyncService
             ->map(fn ($id): int => (int) $id)
             ->all();
 
-        $confirmedSyncTerminalIds = FingerprintSync::query()
+        $existingSyncTerminalIds = FingerprintSync::query()
             ->where('personnel_id', $person->id)
-            ->where('status', 'confirmed')
+            ->whereIn('status', ['pending', 'confirmed'])
             ->pluck('terminal_id')
             ->map(fn ($id): int => (int) $id)
             ->all();
@@ -116,7 +116,7 @@ class FingerprintSyncService
                 continue;
             }
             if (in_array((int) $target->id, $existingInventoryTerminalIds, true)
-                || in_array((int) $target->id, $confirmedSyncTerminalIds, true)
+                || in_array((int) $target->id, $existingSyncTerminalIds, true)
             ) {
                 continue;
             }
@@ -124,6 +124,31 @@ class FingerprintSyncService
             $this->queue($person, $sourceTerminal, $sourceNumber, $target);
             $queued++;
         }
+
+        return $queued;
+    }
+
+    /**
+     * Scan active onboarded personnel with verified fingerprints and queue
+     * missing transfers to any other authorized terminals.
+     */
+    public function queueAllMissing(int $limit = 100): int
+    {
+        $queued = 0;
+
+        Personnel::query()
+            ->onboarded()
+            ->where('status', Personnel::STATUS_ACTIVE)
+            ->where(function ($query): void {
+                $query->whereHas('fingerprintInventories', fn ($q) => $q->whereNotNull('slots')->where('slots', '!=', '[]'))
+                    ->orWhereHas('fingerprintEnrollments', fn ($q) => $q->where('status', FingerprintEnrollment::STATUS_CONFIRMED));
+            })
+            ->orderBy('id')
+            ->limit(max(1, $limit))
+            ->get()
+            ->each(function (Personnel $person) use (&$queued): void {
+                $queued += $this->queueMissingForPerson($person);
+            });
 
         return $queued;
     }
