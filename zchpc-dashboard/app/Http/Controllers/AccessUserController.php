@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\AccessAuditLog;
 use App\Models\AccessEvent;
 use App\Models\AccessGroup;
@@ -17,6 +18,8 @@ use App\Services\DeviceActivityLogger;
 use App\Services\DoorAccessService;
 use App\Services\DoorCatalog;
 use App\Services\FingerprintEnrollmentService;
+use App\Services\FingerprintInventoryService;
+use App\Services\FingerprintSyncService;
 use App\Services\PersonnelPhotoService;
 use App\Services\PersonnelProfileService;
 use Carbon\Carbon;
@@ -353,6 +356,13 @@ class AccessUserController extends Controller
                 ->latest('id')->limit(12)->get()
             : collect();
 
+        $duplicateProfiles = Personnel::query()
+            ->whereKeyNot($personnel->id)
+            ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower(trim($personnel->name))])
+            ->with('fingerprintInventories.terminal')
+            ->orderBy('id')
+            ->get();
+
         return view('access.show', [
             'personnel' => $personnel,
             'controllerStates' => $this->access->controllerStates($personnel),
@@ -363,6 +373,7 @@ class AccessUserController extends Controller
             'history' => $personnel->accessEvents()->orderByDesc('occurred_at')->limit(15)->get(),
             'enrollments' => $personnel->fingerprintEnrollments()->latest('id')->limit(10)->get(),
             'audits' => $audits,
+            'duplicateProfiles' => $duplicateProfiles,
         ]);
     }
 
@@ -568,8 +579,35 @@ class AccessUserController extends Controller
         Gate::authorize('access.manage');
 
         $result = $this->access->syncPersonnel($personnel, $request->user());
+        app(FingerprintInventoryService::class)->refreshPerson($personnel->refresh());
 
         return back()->with('success', 'Synchronization attempted. '.$this->syncSentence($result));
+    }
+
+    public function refreshFingerprints(Personnel $personnel): RedirectResponse
+    {
+        Gate::authorize('access.manage');
+
+        $summary = app(FingerprintInventoryService::class)->refreshPerson($personnel);
+        $fpSync = app(FingerprintSyncService::class);
+        $queued = $fpSync->queueMissingForPerson($personnel->refresh());
+        $copied = $queued > 0 ? $fpSync->processForPerson($personnel)['confirmed'] : 0;
+
+        if ($queued > $copied && config('queue.default') !== 'sync') {
+            ProcessAccessSyncJob::dispatch();
+        }
+
+        $message = "Checked {$summary['checked']} online terminal(s)";
+        if ($summary['offline'] > 0) {
+            $message .= " ({$summary['offline']} offline)";
+        }
+        if ($copied > 0) {
+            $message .= "; copied fingerprints to {$copied} terminal(s)";
+        } elseif ($queued > 0) {
+            $message .= "; queued {$queued} fingerprint transfer(s)";
+        }
+
+        return back()->with('success', $message.'.');
     }
 
     public function suspend(Request $request, Personnel $personnel): RedirectResponse

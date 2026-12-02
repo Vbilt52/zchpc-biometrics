@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\FingerprintEnrollment;
+use App\Models\FingerprintInventory;
 use App\Models\FingerprintSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -388,11 +389,25 @@ class FingerprintSyncService
                 $confirmedSlots[] = $targetSlot;
             }
             $slots = array_values(array_unique($confirmedSlots));
+            $sourceSlots = array_values(array_unique(array_map('intval', array_keys($templates))));
+            $targetSlots = array_values(array_unique(array_map('intval', array_keys($existing) ?: $slots)));
+            sort($sourceSlots);
+            sort($targetSlots);
             $this->persist($task, ['status' => 'confirmed', 'confirmed_slots' => $slots, 'confirmed_at' => now(),
                 'next_attempt_at' => null, 'message' => count($slots).' fingerprint slot(s) verified on the destination.'],
-                fn () => app(AccessAuditLogger::class)->log('fingerprints_synchronized', 'success',
-                    'Existing fingerprints copied and read back on the authorized destination.',
-                    ['source_terminal_id' => $source->id, 'slots' => $slots], personnel: $person, terminal: $target));
+                function () use ($person, $source, $target, $task, $slots, $sourceSlots, $targetSlots): void {
+                    FingerprintInventory::updateOrCreate(
+                        ['personnel_id' => $person->id, 'terminal_id' => $source->id],
+                        ['device_employee_no' => $task->source_employee_no, 'slots' => $sourceSlots, 'checked_at' => now(), 'last_error' => null],
+                    );
+                    FingerprintInventory::updateOrCreate(
+                        ['personnel_id' => $person->id, 'terminal_id' => $target->id],
+                        ['device_employee_no' => $task->target_employee_no, 'slots' => $targetSlots, 'checked_at' => now(), 'last_error' => null],
+                    );
+                    app(AccessAuditLogger::class)->log('fingerprints_synchronized', 'success',
+                        'Existing fingerprints copied and read back on the authorized destination.',
+                        ['source_terminal_id' => $source->id, 'slots' => $slots], personnel: $person, terminal: $target);
+                });
         } catch (\Throwable $error) {
             $attempts = min(65535, $task->attempts + 1);
             // Transport exceptions can include response bodies. Never persist them.

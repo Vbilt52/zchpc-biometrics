@@ -12,6 +12,8 @@
     $fingerprints = $personnel->confirmedFingerprints();
     $observedFingerprints = $personnel->fingerprintInventories->sortBy('terminal_id')->values();
     $observedSlotCount = $observedFingerprints->sum(fn ($inventory) => count($inventory->slotNumbers()));
+    $uniqueObservedSlots = $observedFingerprints->flatMap(fn ($inventory) => $inventory->slotNumbers())->unique()->sort()->values();
+    $duplicateProfiles = $duplicateProfiles ?? collect();
     $pending = $personnel->pendingSyncs;
     $canManage = auth()->user()->can('access.manage');
 @endphp
@@ -34,9 +36,12 @@
                     <span class="badge badge-{{ $personnel->accessStateTone() === 'muted' ? 'muted' : $personnel->accessStateTone() }}">{{ $personnel->accessStateLabel() }}</span>
                     <span class="badge {{ $personnel->roleBadgeClass() }}">{{ $personnel->roleLabel() }}</span>
                     @if($observedSlotCount > 0)
-                        <span class="badge badge-success"><i class="fa-solid fa-fingerprint"></i> {{ $observedSlotCount }} enrolled</span>
+                        <span class="badge badge-success"><i class="fa-solid fa-fingerprint"></i> {{ $uniqueObservedSlots->count() }} unique ({{ $observedSlotCount }} across devices)</span>
                     @else
                         <span class="badge badge-muted">No fingerprint</span>
+                    @endif
+                    @if($duplicateProfiles->isNotEmpty())
+                        <span class="badge badge-warning"><i class="fa-solid fa-clone"></i> {{ $duplicateProfiles->count() }} duplicate profile(s)</span>
                     @endif
                 </div>
             </div>
@@ -128,8 +133,32 @@
     <div class="table-card" style="padding:1.25rem;">
         <div style="display:flex;justify-content:space-between;gap:.75rem;flex-wrap:wrap;align-items:center;margin-bottom:.6rem;">
             <h3 style="margin:0;font-size:.95rem;">Biometric enrollment</h3>
-            <a href="{{ route('access.users.enroll', $personnel) }}" class="btn btn-outline" style="padding:.3rem .6rem;font-size:.75rem;">Manage</a>
+            <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+                @if($canManage && ! $personnel->isDraft())
+                    <form method="POST" action="{{ route('access.users.fingerprints.refresh', $personnel) }}" style="margin:0;">
+                        @csrf
+                        <button type="submit" class="btn btn-outline" style="padding:.3rem .6rem;font-size:.75rem;">
+                            <i class="fa-solid fa-rotate"></i> Refresh live
+                        </button>
+                    </form>
+                @endif
+                <a href="{{ route('access.users.enroll', $personnel) }}" class="btn btn-outline" style="padding:.3rem .6rem;font-size:.75rem;">Manage</a>
+            </div>
         </div>
+
+        @if($duplicateProfiles->isNotEmpty())
+            <div class="notice notice-warning" style="margin-bottom:.75rem;padding:.65rem .85rem;">
+                <i class="fa-solid fa-triangle-exclamation" style="margin-top:.1rem;"></i>
+                <div style="font-size:.8rem;">
+                    <strong>Duplicate profile(s) with the same name:</strong>
+                    @foreach($duplicateProfiles as $dup)
+                        <a href="{{ route('access.users.show', $dup) }}" style="font-weight:600;color:inherit;text-decoration:underline;">
+                            {{ $dup->employee_id }} ({{ $dup->fingerprintInventories->sum(fn ($i) => count($i->slotNumbers())) }} print(s))
+                        </a>@if(! $loop->last), @endif
+                    @endforeach
+                </div>
+            </div>
+        @endif
 
         @forelse($observedFingerprints as $inventory)
             <div style="border-bottom:1px solid var(--zchpc-border);padding:.55rem 0;">

@@ -3,7 +3,9 @@
 namespace App\Services;
 
 use App\Jobs\EnrollFingerprintJob;
+use App\Jobs\ProcessAccessSyncJob;
 use App\Models\FingerprintEnrollment;
+use App\Models\FingerprintInventory;
 use App\Models\Personnel;
 use App\Models\Terminal;
 use App\Models\User;
@@ -468,6 +470,28 @@ class FingerprintEnrollmentService
             'device_response' => $this->redactedSummary($response),
             'finished_at' => now(),
         ]);
+
+        if ($status === FingerprintEnrollment::STATUS_CONFIRMED && $enrollment->personnel_id && $enrollment->terminal_id) {
+            $existing = FingerprintInventory::where('personnel_id', $enrollment->personnel_id)
+                ->where('terminal_id', $enrollment->terminal_id)
+                ->first();
+            $slots = array_values(array_unique(array_merge($existing?->slotNumbers() ?? [], [(int) $enrollment->finger_id])));
+            sort($slots);
+
+            FingerprintInventory::updateOrCreate(
+                ['personnel_id' => $enrollment->personnel_id, 'terminal_id' => $enrollment->terminal_id],
+                [
+                    'device_employee_no' => $enrollment->employee_no,
+                    'slots' => $slots,
+                    'checked_at' => now(),
+                    'last_error' => null,
+                ],
+            );
+
+            if ($enrollment->personnel && app(FingerprintSyncService::class)->queueMissingForPerson($enrollment->personnel) > 0 && config('queue.default') !== 'sync') {
+                ProcessAccessSyncJob::dispatch();
+            }
+        }
 
         $this->audit->log(
             $status === FingerprintEnrollment::STATUS_CONFIRMED ? 'enrollment_confirmed' : 'enrollment_failed',

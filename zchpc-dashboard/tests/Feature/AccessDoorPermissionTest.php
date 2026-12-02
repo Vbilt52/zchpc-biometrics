@@ -786,4 +786,92 @@ class AccessDoorPermissionTest extends TestCase
             'status' => 'cancelled',
         ]);
     }
+
+    public function test_fingerprint_inventory_updates_in_real_time_and_duplicate_profiles_are_surfaced(): void
+    {
+        $admin = User::factory()->create();
+        $ups = Terminal::create([
+            'name' => 'UPS Room', 'phase' => 'Phase 1', 'ip' => '192.0.2.70',
+            'port' => 80, 'username' => 'admin', 'password' => 'test', 'protocol' => 'http',
+            'timeout' => 5, 'verify_ssl' => false, 'status' => Terminal::STATUS_ONLINE,
+            'last_checked_at' => now(), 'last_seen_at' => now(),
+        ]);
+        $main = Terminal::create([
+            'name' => 'Main Entrance', 'phase' => 'Phase 1', 'ip' => '192.0.2.71',
+            'port' => 80, 'username' => 'admin', 'password' => 'test', 'protocol' => 'http',
+            'timeout' => 5, 'verify_ssl' => false, 'status' => Terminal::STATUS_ONLINE,
+            'last_checked_at' => now(), 'last_seen_at' => now(),
+        ]);
+        $upsDoor = $this->door($ups, 1, 'UPS Room');
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+
+        $person = $this->person(['employee_no' => 'HPC855', 'name' => 'Prince Sikwehle']);
+        $duplicate = $this->person(['employee_no' => 'HPC858', 'name' => 'Prince Sikwehle']);
+        $person->doors()->attach($upsDoor->id, ['granted_at' => now()]);
+        $person->terminals()->attach($ups->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+
+        FingerprintInventory::create([
+            'personnel_id' => $person->id,
+            'terminal_id' => $ups->id,
+            'device_employee_no' => 'HPC855',
+            'slots' => [1],
+            'checked_at' => now(),
+        ]);
+
+        $template = base64_encode('real-time-template-bytes');
+        $this->deviceRecords[$ups->id]['HPC855'] = [
+            'employeeNo' => 'HPC855', 'name' => 'Prince Sikwehle', 'userType' => 'normal',
+            'Valid' => ['enable' => true, 'timeType' => 'local', 'beginTime' => '2026-01-01T00:00:00', 'endTime' => '2037-12-31T23:59:59'],
+            'doorRight' => '1', 'RightPlan' => [['doorNo' => 1, 'planTemplateNo' => '1']], 'phoneNumber' => '',
+        ];
+        $this->connect([$ups, $main]);
+
+        $upsFpClient = Mockery::mock(HikvisionClient::class);
+        $mainFpClient = Mockery::mock(HikvisionClient::class);
+        $mainSlots = [];
+
+        $upsFpClient->shouldReceive('post')->with('/ISAPI/AccessControl/UserInfo/Search', Mockery::type('array'))
+            ->andReturn(['UserInfoSearch' => ['responseStatusStrg' => 'OK', 'totalMatches' => 1, 'UserInfo' => [$this->deviceRecords[$ups->id]['HPC855']]]]);
+        $upsFpClient->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrintUpload', Mockery::type('array'))
+            ->andReturn(['FingerPrintInfo' => ['FingerPrintList' => [['fingerPrintID' => 1, 'fingerType' => 'normalFP', 'fingerData' => $template]]]]);
+
+        $mainFpClient->shouldReceive('post')->with('/ISAPI/AccessControl/UserInfo/Search', Mockery::type('array'))
+            ->andReturnUsing(fn () => ['UserInfoSearch' => ['responseStatusStrg' => 'OK', 'totalMatches' => 1, 'UserInfo' => [$this->deviceRecords[$main->id]['HPC855']]]]);
+        $mainFpClient->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrintUpload', Mockery::type('array'))
+            ->andReturnUsing(function () use (&$mainSlots): array {
+                $list = [];
+                foreach ($mainSlots as $slot => $data) {
+                    $list[] = ['fingerPrintID' => $slot, 'fingerType' => 'normalFP', 'fingerData' => $data];
+                }
+
+                return ['FingerPrintInfo' => $list === [] ? ['status' => 'NoFP'] : ['FingerPrintList' => $list]];
+            });
+        $mainFpClient->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrint/SetUp', Mockery::type('array'))
+            ->andReturnUsing(function (string $path, array $payload) use (&$mainSlots): array {
+                $cfg = $payload['FingerPrintCfg'];
+                $mainSlots[(int) $cfg['fingerPrintID']] = $cfg['fingerData'];
+
+                return ['FingerPrintStatus' => ['StatusList' => [['cardReaderRecvStatus' => 1]]]];
+            });
+
+        $factory = Mockery::mock(DeviceClientFactory::class);
+        $factory->shouldReceive('forTerminal')->with(Mockery::on(fn ($t) => $t->id === $ups->id), Mockery::any())->andReturn($upsFpClient);
+        $factory->shouldReceive('forTerminal')->with(Mockery::on(fn ($t) => $t->id === $main->id), Mockery::any())->andReturn($mainFpClient);
+        $this->app->instance(DeviceClientFactory::class, $factory);
+        $this->app->forgetInstance(FingerprintSyncService::class);
+
+        $this->actingAs($admin)
+            ->put(route('access.users.doors.sync', $person), ['door_ids' => [$upsDoor->id, $mainDoor->id]])
+            ->assertRedirect();
+
+        // Inventory for Main Entrance must be updated immediately without waiting 6 hours.
+        $this->assertSame([1], FingerprintInventory::where('personnel_id', $person->id)->where('terminal_id', $main->id)->firstOrFail()->slots);
+
+        $this->actingAs($admin)
+            ->get(route('access.users.show', $person))
+            ->assertOk()
+            ->assertSee('1 unique (2 across devices)')
+            ->assertSee('1 duplicate profile(s)')
+            ->assertSee($duplicate->fresh()->employee_id);
+    }
 }

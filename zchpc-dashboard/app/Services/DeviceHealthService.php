@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Jobs\ProcessAccessSyncJob;
 use App\Models\FingerprintEnrollment;
+use App\Models\FingerprintSync;
 use App\Models\PendingTerminalSync;
 use App\Models\Terminal;
 use App\Models\User;
@@ -139,17 +140,26 @@ class DeviceHealthService
             if ($outcome['ok'] && $previousStatus !== Terminal::STATUS_ONLINE) {
                 PendingTerminalSync::where('terminal_id', $terminal->id)
                     ->where('next_attempt_at', '>', now())->update(['next_attempt_at' => now()]);
+
+                FingerprintSync::where('status', 'pending')
+                    ->where(fn ($q) => $q->where('terminal_id', $terminal->id)->orWhere('source_terminal_id', $terminal->id))
+                    ->where('next_attempt_at', '>', now())
+                    ->update(['next_attempt_at' => now()]);
             }
 
             $this->publishCache($terminal, $outcome['ok'], $outcome['info']);
             $this->alerts->deviceChecked($terminal, $previousStatus, $outcome);
 
             // When an async queue is configured, dispatch the sync job immediately
-            // on recovery so pending grants don't wait for the next cron tick.
+            // on recovery so pending grants, revocations, deletions, and fingerprint
+            // copies don't wait for the next cron tick.
             if ($outcome['ok']
                 && $previousStatus !== Terminal::STATUS_ONLINE
                 && config('queue.default') !== 'sync'
-                && PendingTerminalSync::where('terminal_id', $terminal->id)->exists()
+                && (PendingTerminalSync::where('terminal_id', $terminal->id)->exists()
+                    || FingerprintSync::where('status', 'pending')
+                        ->where(fn ($q) => $q->where('terminal_id', $terminal->id)->orWhere('source_terminal_id', $terminal->id))
+                        ->exists())
             ) {
                 ProcessAccessSyncJob::dispatch();
             }

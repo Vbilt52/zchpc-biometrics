@@ -69,4 +69,77 @@ class FingerprintInventoryService
 
         return $result;
     }
+
+    /**
+     * Refresh live fingerprint slots for one person across all online terminals
+     * where they have an assignment, alias, or existing inventory record.
+     *
+     * @return array{checked: int, offline: int, errors: int}
+     */
+    public function refreshPerson(Personnel $person): array
+    {
+        $summary = ['checked' => 0, 'offline' => 0, 'errors' => 0];
+        $person->loadMissing(['terminals', 'fingerprintInventories']);
+
+        $terminalIds = $person->terminals->pluck('id')
+            ->merge($person->fingerprintInventories->pluck('terminal_id'))
+            ->filter()
+            ->unique()
+            ->values();
+
+        if ($terminalIds->isEmpty()) {
+            return $summary;
+        }
+
+        $terminals = Terminal::apiManaged()->whereIn('id', $terminalIds)->orderBy('id')->get();
+
+        foreach ($terminals as $terminal) {
+            if (! $terminal->isOnline()) {
+                $summary['offline']++;
+
+                continue;
+            }
+
+            $allSlots = [];
+            $primaryNumber = $person->employee_no;
+            $hadError = false;
+
+            foreach (PersonnelDeviceIdentity::numbers($person, $terminal) as $number) {
+                try {
+                    $slots = $this->fingerprints->fingerprintSlots($terminal, $number);
+                    $allSlots = array_merge($allSlots, $slots);
+                    if ($slots !== [] && $primaryNumber === $person->employee_no) {
+                        $primaryNumber = $number;
+                    }
+                } catch (\Throwable) {
+                    $hadError = true;
+                }
+            }
+
+            if ($hadError && $allSlots === []) {
+                FingerprintInventory::where('personnel_id', $person->id)
+                    ->where('terminal_id', $terminal->id)
+                    ->update(['last_error' => 'Fingerprint status could not be read from the terminal.', 'updated_at' => now()]);
+                $summary['errors']++;
+
+                continue;
+            }
+
+            $uniqueSlots = array_values(array_unique(array_map('intval', $allSlots)));
+            sort($uniqueSlots);
+
+            FingerprintInventory::updateOrCreate(
+                ['personnel_id' => $person->id, 'terminal_id' => $terminal->id],
+                [
+                    'device_employee_no' => $primaryNumber,
+                    'slots' => $uniqueSlots,
+                    'checked_at' => now(),
+                    'last_error' => null,
+                ],
+            );
+            $summary['checked']++;
+        }
+
+        return $summary;
+    }
 }

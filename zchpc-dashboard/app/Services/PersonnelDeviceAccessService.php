@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Jobs\ProcessAccessSyncJob;
 use App\Models\DeviceSyncEvent;
 use App\Models\Door;
+use App\Models\FingerprintInventory;
+use App\Models\FingerprintSync;
 use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -221,7 +223,7 @@ class PersonnelDeviceAccessService
 
                     DB::table('pending_terminal_syncs')->upsert(array_map(fn (array $pair): array => $pair + [
                         'operation' => 'delete', 'attempts' => 0, 'last_error' => 'Removal awaiting device confirmation.',
-                        'last_attempt_at' => $now, 'next_attempt_at' => $now->copy()->addMinute(),
+                        'last_attempt_at' => $now, 'next_attempt_at' => $now,
                         'created_at' => $now, 'updated_at' => $now,
                     ], $pairs), ['terminal_id', 'personnel_id'],
                         ['operation', 'attempts', 'last_error', 'last_attempt_at', 'next_attempt_at', 'updated_at']);
@@ -229,6 +231,10 @@ class PersonnelDeviceAccessService
 
                 app(AccessAuditLogger::class)->logBulkPersonnelRemoval(
                     $people, count($ids), array_map('count', $targets), $actor, $ipAddress);
+
+                if ($pairs !== [] && config('queue.default') !== 'sync') {
+                    ProcessAccessSyncJob::dispatch();
+                }
 
                 return ['removed' => $people->count(), 'pending' => count($pairs)];
             });
@@ -254,8 +260,17 @@ class PersonnelDeviceAccessService
             }
         });
 
-        // Hardware is handled by the scheduler so an offline device cannot hold the request open.
-        return ['synced' => 0, 'pending' => $terminals->count()];
+        $result = ['synced' => 0, 'pending' => $terminals->count()];
+
+        if ($result['pending'] > 0 && config('queue.default') !== 'sync') {
+            PendingTerminalSync::where('personnel_id', $person->id)
+                ->where('operation', 'delete')
+                ->update(['next_attempt_at' => now()]);
+            ProcessAccessSyncJob::dispatch();
+        }
+
+        // Hardware is handled by the background queue/scheduler so an offline device cannot hold the request open.
+        return $result;
     }
 
     /** Terminal IDs whose controller must be told about this person's removal. */
@@ -544,15 +559,18 @@ class PersonnelDeviceAccessService
     private function removeSingleIdentity(Personnel $person, Terminal $terminal): void
     {
         $client = $this->deviceManager->device($terminal->name);
-        if ($this->readPerson($client, $person->employee_no) === null) {
-            return;
-        }
-        $client->put('/ISAPI/AccessControl/UserInfo/Delete', ['UserInfoDelCond' => [
-            'EmployeeNoList' => [['employeeNo' => $person->employee_no]],
-        ]]);
         if ($this->readPerson($client, $person->employee_no) !== null) {
-            throw new \RuntimeException('Device removal has not been confirmed on '.$terminal->name.'.');
+            $client->put('/ISAPI/AccessControl/UserInfo/Delete', ['UserInfoDelCond' => [
+                'EmployeeNoList' => [['employeeNo' => $person->employee_no]],
+            ]]);
+            if ($this->readPerson($client, $person->employee_no) !== null) {
+                throw new \RuntimeException('Device removal has not been confirmed on '.$terminal->name.'.');
+            }
         }
+
+        FingerprintInventory::where('personnel_id', $person->id)->where('terminal_id', $terminal->id)->delete();
+        FingerprintSync::where('personnel_id', $person->id)->where('terminal_id', $terminal->id)->where('status', 'pending')
+            ->update(['status' => 'cancelled', 'message' => 'Person deleted from device.', 'next_attempt_at' => null]);
     }
 
     private function writeName(Personnel $person, Terminal $terminal): void
