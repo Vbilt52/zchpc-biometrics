@@ -122,4 +122,51 @@ class LiveDashboardAndSearchTest extends TestCase
             ->assertViewHas('serverRoomEntries', 1)
             ->assertViewHas('upsRoomEntries', 1);
     }
+
+    public function test_recent_events_exclude_door_sensor_noise_and_label_fingerprint_and_sensor_accurately(): void
+    {
+        $admin = User::factory()->create(['role' => User::ROLE_ADMIN]);
+        $terminal = Terminal::create([
+            'name' => 'Main Entrance', 'ip' => '192.0.2.90', 'port' => 80,
+            'username' => 'admin', 'password' => 'secret', 'status' => 'online',
+        ]);
+        $person = Personnel::create([
+            'employee_no' => 'HPC855', 'name' => 'Prince Sikwehle', 'status' => 'active',
+        ]);
+
+        // Door sensor unlock/lock events (minor 21, 22) must not be labeled PIN or Denied.
+        $unlock = AccessEvent::create([
+            'event_key' => 'EVT-LOCK-21', 'terminal_id' => $terminal->id,
+            'occurred_at' => now(), 'major' => 5, 'minor' => 21,
+            'raw_payload' => ['doorNo' => 1],
+        ]);
+        $lock = AccessEvent::create([
+            'event_key' => 'EVT-LOCK-22', 'terminal_id' => $terminal->id,
+            'occurred_at' => now(), 'major' => 5, 'minor' => 22,
+            'raw_payload' => ['doorNo' => 1],
+        ]);
+        $fp = AccessEvent::create([
+            'event_key' => 'EVT-FP-38', 'terminal_id' => $terminal->id,
+            'employee_no' => 'HPC855', 'person_name' => 'Prince Sikwehle',
+            'occurred_at' => now()->subSecond(), 'major' => 5, 'minor' => 38,
+            'raw_payload' => ['doorNo' => 1, 'currentVerifyMode' => 'fingerPrint'],
+        ]);
+
+        $this->assertSame('Door Sensor', $unlock->methodLabel());
+        $this->assertSame('Info', $unlock->outcomeLabel());
+        $this->assertSame('Door Sensor', $lock->methodLabel());
+        $this->assertSame('Info', $lock->outcomeLabel());
+        $this->assertFalse($lock->isFailedAttempt());
+
+        $this->assertSame('Fingerprint', $fp->methodLabel());
+        $this->assertSame('Granted', $fp->outcomeLabel());
+
+        $this->actingAs($admin)
+            ->getJson(route('dashboard.live-data'))
+            ->assertOk()
+            ->assertJsonCount(1, 'recentEvents')
+            ->assertJsonPath('recentEvents.0.name', 'Prince Sikwehle')
+            ->assertJsonPath('recentEvents.0.method', 'Fingerprint')
+            ->assertJsonPath('recentEvents.0.outcome', 'Granted');
+    }
 }

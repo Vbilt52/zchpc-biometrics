@@ -234,6 +234,10 @@ class DashboardController extends Controller
         unset($bar);
         $eventsTodayCount = $chartDays[6]['count'];
         $recentEvents = AccessEvent::with(['terminal', 'personnel'])
+            ->where(function ($query): void {
+                $query->where(fn ($q) => $q->whereNotNull('employee_no')->where('employee_no', '!=', ''))
+                    ->orWhere(fn ($q) => $q->where('major', 5)->where('minor', 28));
+            })
             ->orderByDesc('occurred_at')
             ->orderByDesc('id')
             ->limit(10)

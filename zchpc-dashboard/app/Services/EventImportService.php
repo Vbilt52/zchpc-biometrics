@@ -47,7 +47,7 @@ class EventImportService
                     'occurred_at' => $this->eventTime($event),
                     'major' => $this->eventInteger($event, 'major'),
                     'minor' => $this->eventInteger($event, 'minor'),
-                    'verify_mode' => $this->eventValue($event, ['verifyMode', 'type']),
+                    'verify_mode' => $this->eventValue($event, ['currentVerifyMode', 'verifyMode', 'type']),
                     'event_type' => $this->eventValue($event, ['eventType']),
                     'raw_payload' => $event,
                 ],

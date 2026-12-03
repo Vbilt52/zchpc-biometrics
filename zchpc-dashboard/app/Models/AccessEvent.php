@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class AccessEvent extends Model
 {
-    public const DENIED_MINOR_CODES = [2, 3, 22, 39, 40, 76];
+    public const DENIED_MINOR_CODES = [2, 3, 39, 40, 76];
 
     public function scopeFailedAttempt(Builder $query): void
     {
@@ -28,9 +28,9 @@ class AccessEvent extends Model
     public function scopeGrantedAccess(Builder $query): void
     {
         $query->where(function (Builder $q): void {
-            $q->where('event_type', 'AccessGranted')->orWhere(fn (Builder $q) => $q->where('major', 5)->whereIn('minor', [1, 21, 25, 26, 27, 38, 65, 75]));
+            $q->where('event_type', 'AccessGranted')->orWhere(fn (Builder $q) => $q->where('major', 5)->whereIn('minor', [1, 25, 26, 27, 38, 65, 75]));
         })->where(fn (Builder $q) => $q->whereNull('event_type')->orWhere('event_type', '!=', 'AccessDenied'))
-            ->where(fn (Builder $q) => $q->whereNull('major')->orWhere('major', '!=', 5)->orWhereNull('minor')->orWhereNotIn('minor', [...self::DENIED_MINOR_CODES, 28]));
+            ->where(fn (Builder $q) => $q->whereNull('major')->orWhere('major', '!=', 5)->orWhereNull('minor')->orWhereNotIn('minor', [...self::DENIED_MINOR_CODES, 21, 22, 23, 24, 28]));
     }
 
     protected $fillable = [
@@ -115,7 +115,28 @@ class AccessEvent extends Model
     public function methodLabel(): string
     {
         $minor = (int) ($this->minor ?? 0);
-        $method = strtolower((string) ($this->verify_mode ?? ''));
+        $rawMode = (string) ($this->verify_mode ?: ($this->raw_payload['currentVerifyMode'] ?? $this->raw_payload['verifyMode'] ?? ''));
+        $method = strtolower(trim($rawMode));
+        $normalized = preg_replace('/[^a-z]/', '', $method);
+
+        if (in_array($normalized, ['fingerprint', 'fp'], true)) {
+            return 'Fingerprint';
+        }
+        if (in_array($normalized, ['fingerprintpin', 'fingerprintandpin', 'fppin'], true)) {
+            return 'Fingerprint + PIN';
+        }
+        if (in_array($normalized, ['face', 'faceid'], true)) {
+            return 'Face';
+        }
+        if ($normalized === 'card') {
+            return 'Card';
+        }
+        if ($normalized === 'pin') {
+            return 'PIN';
+        }
+        if ($normalized === 'cardorpin') {
+            return 'Card / PIN';
+        }
 
         if (in_array($minor, [38, 39, 40, 41, 42, 25, 26, 27], true)) {
             return 'Fingerprint';
@@ -130,22 +151,14 @@ class AccessEvent extends Model
         }
 
         if (in_array($minor, [21, 22, 23, 24], true)) {
-            return 'PIN';
+            return 'Door Sensor';
         }
 
         if ($minor === 28) {
             return 'Exit Button';
         }
 
-        return match ($method) {
-            'fingerprint' => 'Fingerprint',
-            'fingerprint+pin' => 'Fingerprint + PIN',
-            'pin' => 'PIN',
-            'card' => 'Card',
-            'cardorpin' => 'Card / PIN',
-            '' => 'System',
-            default => ucfirst($method),
-        };
+        return $method === '' ? 'System' : ucfirst($method);
     }
 
     public function outcomeLabel(): string
@@ -155,7 +168,7 @@ class AccessEvent extends Model
         }
         $minor = (int) ($this->minor ?? 0);
 
-        if (($this->major === 5 && in_array($minor, [1, 21, 25, 26, 27, 28, 38, 65, 75], true))
+        if (($this->major === 5 && in_array($minor, [1, 25, 26, 27, 28, 38, 65, 75], true))
             || $this->event_type === 'AccessGranted') {
             return $minor === 28 ? 'Exit' : 'Granted';
         }
