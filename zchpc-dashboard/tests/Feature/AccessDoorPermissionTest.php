@@ -17,6 +17,8 @@ use App\Models\User;
 use App\Services\DeviceClientFactory;
 use App\Services\DeviceHealthService;
 use App\Services\DoorAccessService;
+use App\Services\FingerprintEnrollmentService;
+use App\Services\FingerprintInventoryService;
 use App\Services\FingerprintSyncService;
 use App\Services\NetworkReachability;
 use App\Services\PendingTerminalSyncService;
@@ -873,5 +875,112 @@ class AccessDoorPermissionTest extends TestCase
             ->assertSee('1 unique (2 across devices)')
             ->assertSee('1 duplicate profile(s)')
             ->assertSee($duplicate->fresh()->employee_id);
+    }
+
+    public function test_none_enrolled_terminal_shows_push_and_link_actions_and_links_existing_device_id(): void
+    {
+        $admin = User::factory()->create();
+        $main = Terminal::create([
+            'name' => 'Main Entrance', 'phase' => 'Phase 1', 'ip' => '192.0.2.80',
+            'port' => 80, 'username' => 'admin', 'password' => 'test', 'protocol' => 'http',
+            'timeout' => 5, 'verify_ssl' => false, 'status' => Terminal::STATUS_ONLINE,
+            'last_checked_at' => now(), 'last_seen_at' => now(),
+        ]);
+        $server = Terminal::create([
+            'name' => 'Server Room', 'phase' => 'Phase 1', 'ip' => '192.0.2.81',
+            'port' => 80, 'username' => 'admin', 'password' => 'test', 'protocol' => 'http',
+            'timeout' => 5, 'verify_ssl' => false, 'status' => Terminal::STATUS_ONLINE,
+            'last_checked_at' => now(), 'last_seen_at' => now(),
+        ]);
+        $mainDoor = $this->door($main, 1, 'Main Entrance');
+        $serverDoor = $this->door($server, 1, 'Server Room');
+
+        $person = $this->person(['employee_no' => 'HPC867', 'name' => 'Denzel P Chikomo']);
+        $person->doors()->attach([$mainDoor->id => ['granted_at' => now()], $serverDoor->id => ['granted_at' => now()]]);
+        $person->terminals()->attach($main->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+        $person->terminals()->attach($server->id, ['access_allowed' => true, 'sync_status' => 'confirmed']);
+
+        FingerprintInventory::create([
+            'personnel_id' => $person->id, 'terminal_id' => $main->id,
+            'device_employee_no' => 'HPC867', 'slots' => [5], 'checked_at' => now(),
+        ]);
+        FingerprintInventory::create([
+            'personnel_id' => $person->id, 'terminal_id' => $server->id,
+            'device_employee_no' => 'HPC867', 'slots' => [], 'checked_at' => now(),
+        ]);
+        FingerprintSync::create([
+            'personnel_id' => $person->id,
+            'terminal_id' => $server->id,
+            'source_terminal_id' => $main->id,
+            'source_employee_no' => 'HPC867',
+            'target_employee_no' => 'HPC867',
+            'status' => 'pending',
+            'attempts' => 1,
+            'message' => 'This fingerprint already belongs to device ID 193. Review the existing enrollment; no identity was removed.',
+            'next_attempt_at' => now()->addMinute(),
+        ]);
+
+        // Show page exposes both Push recorded print and Link ID 193 & grant.
+        $this->actingAs($admin)
+            ->get(route('access.users.show', $person))
+            ->assertOk()
+            ->assertSee('Push recorded print')
+            ->assertSee('Link ID 193', false);
+
+        // Device holds Denzel's old ID 193 with slot #5 on Server Room.
+        $this->deviceRecords[$main->id]['HPC867'] = [
+            'employeeNo' => 'HPC867', 'name' => 'Denzel P Chikomo', 'userType' => 'normal',
+            'Valid' => ['enable' => true, 'timeType' => 'local', 'beginTime' => '2026-01-01T00:00:00', 'endTime' => '2037-12-31T23:59:59'],
+            'doorRight' => '1', 'RightPlan' => [['doorNo' => 1, 'planTemplateNo' => '1']], 'phoneNumber' => '',
+        ];
+        $this->deviceRecords[$server->id]['HPC867'] = $this->deviceRecords[$main->id]['HPC867'];
+        $this->deviceRecords[$server->id]['193'] = [
+            'employeeNo' => '193', 'name' => 'Denzel P Chikomo', 'userType' => 'normal',
+        ];
+        $this->connect([$main, $server]);
+
+        $fpClientMain = Mockery::mock(HikvisionClient::class);
+        $fpClientMain->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrint/Search', Mockery::type('array'))
+            ->andReturn(['FingerPrintInfo' => ['FingerPrintList' => [['fingerPrintID' => 5]]]]);
+        $fpClientMain->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrintUpload', Mockery::type('array'))
+            ->andReturn(['FingerPrintInfo' => ['FingerPrintList' => [['fingerPrintID' => 5]]]]);
+        $fpClientServer = Mockery::mock(HikvisionClient::class);
+        $fpClientServer->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrint/Search', Mockery::type('array'))
+            ->andReturnUsing(function (string $path, array $payload): array {
+                if (($payload['FingerPrintCond']['employeeNo'] ?? '') === '193') {
+                    return ['FingerPrintInfo' => ['FingerPrintList' => [['fingerPrintID' => 5]]]];
+                }
+
+                return ['FingerPrintInfo' => ['status' => 'NoFP']];
+            });
+        $fpClientServer->shouldReceive('post')->with('/ISAPI/AccessControl/FingerPrintUpload', Mockery::type('array'))
+            ->andReturnUsing(function (string $path, array $payload): array {
+                if (($payload['FingerPrintCond']['employeeNo'] ?? '') === '193') {
+                    return ['FingerPrintInfo' => ['FingerPrintList' => [['fingerPrintID' => 5]]]];
+                }
+
+                return ['FingerPrintInfo' => ['status' => 'NoFP']];
+            });
+
+        $factory = Mockery::mock(DeviceClientFactory::class);
+        $factory->shouldReceive('forTerminal')->with(Mockery::on(fn ($t) => $t->id === $main->id), Mockery::any())->andReturn($fpClientMain);
+        $factory->shouldReceive('forTerminal')->with(Mockery::on(fn ($t) => $t->id === $server->id), Mockery::any())->andReturn($fpClientServer);
+        $this->app->instance(DeviceClientFactory::class, $factory);
+        $this->app->forgetInstance(FingerprintEnrollmentService::class);
+        $this->app->forgetInstance(FingerprintInventoryService::class);
+
+        $this->actingAs($admin)
+            ->post(route('access.users.fingerprints.link', [$person, $server]), ['device_employee_no' => '193'])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertSame('normal', $this->deviceRecords[$server->id]['193']['userType']);
+        $this->assertSame('1', $this->deviceRecords[$server->id]['193']['doorRight']);
+        $this->assertSame([5], FingerprintInventory::where('personnel_id', $person->id)->where('terminal_id', $server->id)->firstOrFail()->slots);
+        $this->assertDatabaseHas('fingerprint_syncs', [
+            'personnel_id' => $person->id,
+            'terminal_id' => $server->id,
+            'status' => 'confirmed',
+        ]);
     }
 }

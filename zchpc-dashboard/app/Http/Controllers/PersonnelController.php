@@ -52,7 +52,7 @@ class PersonnelController extends Controller
 
     public function index(Request $request): View|RedirectResponse
     {
-        $query = Personnel::with(['terminals', 'accessGroup', 'fingerprintInventories.terminal']);
+        $query = Personnel::with(['terminals', 'accessGroup', 'fingerprintInventories.terminal', 'fingerprintSyncs.terminal']);
         if ($terminalId = $request->integer('terminal_id')) {
             $query->whereHas('terminals', fn ($query) => $query->where('terminals.id', $terminalId)->where('personnel_terminals.access_allowed', true));
         }
@@ -502,16 +502,21 @@ class PersonnelController extends Controller
 
         $synced = $result['synced'];
         $pending = $result['pending'];
+        $pendingFp = $personnel->fingerprintSyncs()->where('status', 'pending')->get();
+        $fpPending = $pendingFp->count();
+        $fpError = $pendingFp->first()?->message;
 
-        if ($synced > 0 && $pending === 0) {
+        if ($synced > 0 && $pending === 0 && $fpPending === 0) {
             $msg = "Person saved and all {$synced} device(s) confirmed. You can enroll a fingerprint below.";
+        } elseif ($synced > 0 && $pending === 0 && $fpPending > 0) {
+            $msg = "Person saved and {$synced} device profile(s) confirmed, but {$fpPending} fingerprint copy/copies are still pending".($fpError ? ": {$fpError}" : '.');
         } elseif ($synced > 0) {
             $msg = "Person saved. {$synced} device(s) confirmed; {$pending} update(s) still pending — retry sync if enrollment is blocked.";
         } else {
             $msg = "Person saved. {$pending} device update(s) are pending confirmation — retry synchronization, then enroll a fingerprint.";
         }
 
-        return redirect(PersonnelListState::url($request))->with('success', $msg);
+        return redirect(PersonnelListState::url($request))->with($fpPending > 0 && $pending === 0 ? 'error' : 'success', $msg);
     }
 
     // =========================================================================

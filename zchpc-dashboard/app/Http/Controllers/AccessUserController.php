@@ -9,6 +9,7 @@ use App\Models\AccessGroup;
 use App\Models\Door;
 use App\Models\FingerprintEnrollment;
 use App\Models\FingerprintInventory;
+use App\Models\FingerprintSync;
 use App\Models\PendingTerminalSync;
 use App\Models\Personnel;
 use App\Models\Terminal;
@@ -20,6 +21,7 @@ use App\Services\DoorCatalog;
 use App\Services\FingerprintEnrollmentService;
 use App\Services\FingerprintInventoryService;
 use App\Services\FingerprintSyncService;
+use App\Services\PersonnelDeviceIdentity;
 use App\Services\PersonnelPhotoService;
 use App\Services\PersonnelProfileService;
 use Carbon\Carbon;
@@ -274,7 +276,7 @@ class AccessUserController extends Controller
 
         $query = Personnel::query()
             ->onboarded()
-            ->with(['accessGroup', 'terminals', 'fingerprintInventories.terminal'])
+            ->with(['accessGroup', 'terminals', 'fingerprintInventories.terminal', 'fingerprintSyncs.terminal'])
             ->withCount([
                 'doors as granted_doors_count' => fn ($query) => $query
                     ->where('doors.is_active', true)
@@ -363,6 +365,10 @@ class AccessUserController extends Controller
             ->orderBy('id')
             ->get();
 
+        $fingerprintSyncsByTerminal = $personnel->fingerprintSyncs()
+            ->get()
+            ->keyBy('terminal_id');
+
         return view('access.show', [
             'personnel' => $personnel,
             'controllerStates' => $this->access->controllerStates($personnel),
@@ -374,6 +380,7 @@ class AccessUserController extends Controller
             'enrollments' => $personnel->fingerprintEnrollments()->latest('id')->limit(10)->get(),
             'audits' => $audits,
             'duplicateProfiles' => $duplicateProfiles,
+            'fingerprintSyncsByTerminal' => $fingerprintSyncsByTerminal,
         ]);
     }
 
@@ -608,6 +615,83 @@ class AccessUserController extends Controller
         }
 
         return back()->with('success', $message.'.');
+    }
+
+    public function pushFingerprintToTerminal(Personnel $personnel, Terminal $terminal): RedirectResponse
+    {
+        Gate::authorize('access.manage');
+
+        if (! $personnel->effectiveDoors()->contains('terminal_id', $terminal->id)) {
+            return back()->with('error', 'Grant at least one door on '.$terminal->name.' before pushing fingerprints to it.');
+        }
+
+        $fpSync = app(FingerprintSyncService::class);
+        $fpSync->queueMissingForPerson($personnel->refresh());
+
+        $pendingTask = FingerprintSync::where('personnel_id', $personnel->id)
+            ->where('terminal_id', $terminal->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($pendingTask === null) {
+            return back()->with('error', 'No recorded source fingerprint was found to copy to '.$terminal->name.'.');
+        }
+
+        $pendingTask->update(['next_attempt_at' => now()]);
+        $result = $fpSync->processForPerson($personnel, true);
+        $task = $pendingTask->fresh();
+
+        if ($task?->status === 'confirmed') {
+            return back()->with('success', 'Recorded fingerprint pushed to '.$terminal->name.' and confirmed.');
+        }
+
+        return back()->with('error', $terminal->name.': '.($task?->message ?? 'Fingerprint transfer is still pending ('.$result['pending'].' pending).'));
+    }
+
+    public function linkFingerprintIdentity(Request $request, Personnel $personnel, Terminal $terminal): RedirectResponse
+    {
+        Gate::authorize('access.manage');
+
+        $validated = $request->validate([
+            'device_employee_no' => ['required', 'string', 'max:32', 'regex:/^[A-Za-z0-9._-]+$/'],
+        ]);
+
+        $deviceEmployeeNo = trim($validated['device_employee_no']);
+
+        try {
+            PersonnelDeviceIdentity::link($personnel, $terminal, $deviceEmployeeNo);
+        } catch (\Throwable $error) {
+            $existingOwner = Personnel::withTrashed()->where('employee_no', $deviceEmployeeNo)->first();
+            $hint = $existingOwner
+                ? ' That device ID belongs to '.$existingOwner->name.' ('.$existingOwner->employee_id.').'
+                : '';
+
+            return back()->with('error', $error->getMessage().$hint);
+        }
+
+        $syncResult = $this->access->syncPersonnel($personnel->refresh(), $request->user());
+        app(FingerprintInventoryService::class)->refreshPerson($personnel->refresh());
+
+        $inventory = FingerprintInventory::where('personnel_id', $personnel->id)
+            ->where('terminal_id', $terminal->id)
+            ->first();
+
+        if ($inventory && $inventory->slotNumbers() !== []) {
+            FingerprintSync::where('personnel_id', $personnel->id)
+                ->where('terminal_id', $terminal->id)
+                ->where('status', 'pending')
+                ->update([
+                    'status' => 'confirmed',
+                    'confirmed_slots' => $inventory->slotNumbers(),
+                    'confirmed_at' => now(),
+                    'next_attempt_at' => null,
+                    'message' => 'Linked existing device ID '.$deviceEmployeeNo.' and verified fingerprint slots.',
+                ]);
+
+            return back()->with('success', 'Linked device ID '.$deviceEmployeeNo.' on '.$terminal->name.' and granted access ('.$this->syncSentence($syncResult).').');
+        }
+
+        return back()->with('success', 'Linked device ID '.$deviceEmployeeNo.' on '.$terminal->name.' ('.$this->syncSentence($syncResult).').');
     }
 
     public function suspend(Request $request, Personnel $personnel): RedirectResponse

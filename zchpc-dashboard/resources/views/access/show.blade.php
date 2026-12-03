@@ -14,6 +14,7 @@
     $observedSlotCount = $observedFingerprints->sum(fn ($inventory) => count($inventory->slotNumbers()));
     $uniqueObservedSlots = $observedFingerprints->flatMap(fn ($inventory) => $inventory->slotNumbers())->unique()->sort()->values();
     $duplicateProfiles = $duplicateProfiles ?? collect();
+    $fingerprintSyncsByTerminal = $fingerprintSyncsByTerminal ?? collect();
     $pending = $personnel->pendingSyncs;
     $canManage = auth()->user()->can('access.manage');
 @endphp
@@ -161,14 +162,41 @@
         @endif
 
         @forelse($observedFingerprints as $inventory)
+            @php
+                $fpSync = $fingerprintSyncsByTerminal->get($inventory->terminal_id);
+                $conflictingDeviceId = null;
+                if ($fpSync && preg_match('/device ID ([A-Za-z0-9._-]{1,32})/', (string) $fpSync->message, $m)) {
+                    $conflictingDeviceId = $m[1];
+                }
+            @endphp
             <div style="border-bottom:1px solid var(--zchpc-border);padding:.55rem 0;">
-                <div style="display:flex;justify-content:space-between;gap:.5rem;">
+                <div style="display:flex;justify-content:space-between;gap:.5rem;align-items:center;flex-wrap:wrap;">
                     <span style="font-size:.86rem;"><i class="fa-solid fa-server" style="color:var(--zchpc-primary);"></i> {{ $inventory->terminal?->name ?? 'Terminal' }}</span>
-                    @if($inventory->slotNumbers() !== [])
-                        <span class="badge badge-success">{{ count($inventory->slotNumbers()) }} enrolled</span>
-                    @else
-                        <span class="badge badge-muted">None enrolled</span>
-                    @endif
+                    <div style="display:flex;gap:.35rem;align-items:center;flex-wrap:wrap;">
+                        @if($inventory->slotNumbers() !== [])
+                            <span class="badge badge-success">{{ count($inventory->slotNumbers()) }} enrolled</span>
+                        @else
+                            @if($canManage && ! $personnel->isDraft() && $observedSlotCount > 0 && $inventory->terminal)
+                                <form method="POST" action="{{ route('access.users.fingerprints.push', [$personnel, $inventory->terminal]) }}" style="margin:0;">
+                                    @csrf
+                                    <button type="submit" class="btn btn-outline" style="padding:.2rem .5rem;font-size:.72rem;">
+                                        <i class="fa-solid fa-fingerprint"></i> Push recorded print
+                                    </button>
+                                </form>
+                                @if($conflictingDeviceId)
+                                    <form method="POST" action="{{ route('access.users.fingerprints.link', [$personnel, $inventory->terminal]) }}" style="margin:0;"
+                                          onsubmit="return confirm('Confirm that device ID {{ addslashes($conflictingDeviceId) }} on {{ addslashes($inventory->terminal->name) }} belongs to {{ addslashes($personnel->name) }}? This will link it and grant door access.')">
+                                        @csrf
+                                        <input type="hidden" name="device_employee_no" value="{{ $conflictingDeviceId }}">
+                                        <button type="submit" class="btn btn-primary" style="padding:.2rem .55rem;font-size:.72rem;">
+                                            Link ID {{ $conflictingDeviceId }} &amp; grant
+                                        </button>
+                                    </form>
+                                @endif
+                            @endif
+                            <span class="badge badge-muted">None enrolled</span>
+                        @endif
+                    </div>
                 </div>
                 <div class="hint">Slots: {{ $inventory->slotNumbers() !== [] ? '#'.implode(', #', $inventory->slotNumbers()) : '—' }} · Checked {{ $inventory->checked_at?->timezone($tz)->format('d M Y H:i') ?? '—' }}</div>
             </div>

@@ -120,6 +120,11 @@ class Personnel extends Model
         return $this->hasMany(FingerprintInventory::class);
     }
 
+    public function fingerprintSyncs(): HasMany
+    {
+        return $this->hasMany(FingerprintSync::class);
+    }
+
     public function syncEvents(): HasMany
     {
         return $this->hasMany(DeviceSyncEvent::class);

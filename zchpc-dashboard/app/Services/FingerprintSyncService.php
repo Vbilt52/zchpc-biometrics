@@ -167,13 +167,13 @@ class FingerprintSyncService
      *
      * @return array{confirmed: int, pending: int, cancelled: int}
      */
-    public function processForPerson(Personnel $person): array
+    public function processForPerson(Personnel $person, bool $force = true): array
     {
         $counts = ['confirmed' => 0, 'pending' => 0, 'cancelled' => 0];
 
         $tasks = FingerprintSync::where('personnel_id', $person->id)
             ->where('status', 'pending')
-            ->where('next_attempt_at', '<=', now())
+            ->when(! $force, fn ($query) => $query->where('next_attempt_at', '<=', now()))
             ->orderBy('id')
             ->get();
 

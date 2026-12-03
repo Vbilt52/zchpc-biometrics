@@ -269,8 +269,8 @@ class DoorAccessService
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
         $fpSync = app(FingerprintSyncService::class);
-        $queuedFingerprints = $fpSync->queueMissingForPerson($personnel->refresh());
-        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($personnel)['pending'] : 0;
+        $fpSync->queueMissingForPerson($personnel->refresh());
+        $fpPending = $fpSync->processForPerson($personnel)['pending'];
 
         if ($fpPending > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
             ProcessAccessSyncJob::dispatch();
@@ -445,8 +445,8 @@ class DoorAccessService
 
         $result = $this->credentials->syncNow($personnel->refresh(), $actor);
         $fpSync = app(FingerprintSyncService::class);
-        $queuedFingerprints = $fpSync->queueMissingForPerson($personnel->refresh());
-        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($personnel)['pending'] : 0;
+        $fpSync->queueMissingForPerson($personnel->refresh());
+        $fpPending = $fpSync->processForPerson($personnel)['pending'];
 
         // Any controller write or fingerprint copy that remains pending is
         // dispatched to the background worker immediately.

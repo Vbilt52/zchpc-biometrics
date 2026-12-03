@@ -305,6 +305,7 @@ function downloadPersonnelPDF() {
                         @php
                             $fingerprintSlots = $person->fingerprintInventories->sum(fn ($inventory) => count($inventory->slotNumbers()));
                             $fingerprintDoors = $person->fingerprintInventories->filter(fn ($inventory) => $inventory->slotNumbers() !== []);
+                            $pendingFingerprintSyncs = $person->fingerprintSyncs->where('status', 'pending');
                         @endphp
                         @if($fingerprintSlots > 0)
                             <span class="badge badge-success"><i class="fa-solid fa-fingerprint"></i> {{ $fingerprintSlots }} enrolled</span>
@@ -315,6 +316,15 @@ function downloadPersonnelPDF() {
                             <span class="badge badge-muted">None enrolled</span>
                         @else
                             <span class="badge badge-muted">Not checked yet</span>
+                        @endif
+                        @if($pendingFingerprintSyncs->isNotEmpty())
+                            <div style="font-size:.72rem;color:#b45309;margin-top:.25rem;" title="{{ $pendingFingerprintSyncs->first()?->message }}">
+                                <strong>{{ $pendingFingerprintSyncs->count() }} copy pending:</strong>
+                                {{ $pendingFingerprintSyncs->map(fn ($sync) => $sync->terminal?->name)->filter()->implode(', ') }}
+                                @if($pendingFingerprintSyncs->first()?->message)
+                                    — {{ \Illuminate\Support\Str::limit($pendingFingerprintSyncs->first()->message, 60) }}
+                                @endif
+                            </div>
                         @endif
                     </td>
                     <td>

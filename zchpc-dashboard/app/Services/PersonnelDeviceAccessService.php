@@ -59,8 +59,8 @@ class PersonnelDeviceAccessService
         });
 
         $fpSync = app(FingerprintSyncService::class);
-        $queuedFingerprints = $fpSync->queueMissingForPerson($person->refresh());
-        $fpPending = $queuedFingerprints > 0 ? $fpSync->processForPerson($person)['pending'] : 0;
+        $fpSync->queueMissingForPerson($person->refresh());
+        $fpPending = $fpSync->processForPerson($person)['pending'];
 
         if ($fpPending > 0 || ($result['pending'] > 0 && config('queue.default') !== 'sync')) {
             ProcessAccessSyncJob::dispatch();
