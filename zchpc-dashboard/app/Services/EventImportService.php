@@ -35,6 +35,14 @@ class EventImportService
             $processed++;
             $employeeNo = $this->eventValue($event, ['employeeNoString', 'employeeNo']);
             $employeeNo = $identities[$employeeNo] ?? $employeeNo;
+            $major = $this->eventInteger($event, 'major');
+            $minor = $this->eventInteger($event, 'minor');
+            $eventType = $this->eventValue($event, ['eventType']);
+
+            if (! $this->shouldStoreEvent($employeeNo, $major, $minor, $eventType)) {
+                continue;
+            }
+
             $personName = $this->eventValue($event, ['name', 'employeeName'])
                 ?? ($employeeNo !== null ? ($namesByEmployeeNo[$employeeNo] ?? null) : null);
 
@@ -45,10 +53,10 @@ class EventImportService
                     'employee_no' => $employeeNo,
                     'person_name' => $personName,
                     'occurred_at' => $this->eventTime($event),
-                    'major' => $this->eventInteger($event, 'major'),
-                    'minor' => $this->eventInteger($event, 'minor'),
+                    'major' => $major,
+                    'minor' => $minor,
                     'verify_mode' => $this->eventValue($event, ['currentVerifyMode', 'verifyMode', 'type']),
-                    'event_type' => $this->eventValue($event, ['eventType']),
+                    'event_type' => $eventType,
                     'raw_payload' => $event,
                 ],
             );
@@ -57,6 +65,24 @@ class EventImportService
         }
 
         return compact('imported', 'updated', 'truncated');
+    }
+
+    /** Skip anonymous door-sensor and system noise; keep person events, exits, grants, and denials. */
+    private function shouldStoreEvent(?string $employeeNo, ?int $major, ?int $minor, ?string $eventType): bool
+    {
+        if ($employeeNo !== null && trim($employeeNo) !== '') {
+            return true;
+        }
+
+        if (in_array($eventType, ['AccessGranted', 'AccessDenied'], true)) {
+            return true;
+        }
+
+        if ($major === 5 && $minor !== null) {
+            return in_array($minor, [1, 25, 26, 27, 28, 38, 65, 75, ...AccessEvent::DENIED_MINOR_CODES], true);
+        }
+
+        return false;
     }
 
     /** @param array<string, mixed> $event */

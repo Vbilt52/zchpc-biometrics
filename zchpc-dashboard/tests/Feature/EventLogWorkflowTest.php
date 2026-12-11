@@ -322,4 +322,71 @@ class EventLogWorkflowTest extends TestCase
 
         return $client;
     }
+
+    public function test_events_page_and_importer_exclude_sensor_noise_and_unknown_persons(): void
+    {
+        $user = User::factory()->create();
+        $terminal = $this->terminal();
+        $person = $this->person();
+        $timestamp = now()->subMinute()->format(DATE_ATOM);
+
+        $client = Mockery::mock(HikvisionClient::class);
+        $client->shouldReceive('post')
+            ->once()
+            ->with('/ISAPI/AccessControl/AcsEvent', Mockery::type('array'))
+            ->andReturn([
+                'AcsEvent' => [
+                    'InfoList' => [
+                        ['time' => $timestamp, 'major' => 5, 'minor' => 21],
+                        ['time' => $timestamp, 'major' => 5, 'minor' => 22],
+                        ['time' => $timestamp, 'major' => 1, 'minor' => 1],
+                        ['time' => $timestamp, 'major' => 5, 'minor' => 28],
+                        [
+                            'time' => $timestamp,
+                            'employeeNoString' => $person->employee_no,
+                            'major' => 5,
+                            'minor' => 38,
+                            'currentVerifyMode' => 'fingerPrint',
+                            'eventType' => 'AccessGranted',
+                        ],
+                    ],
+                    'responseStatusStrg' => 'OK',
+                ],
+            ]);
+
+        $manager = Mockery::mock(DeviceManager::class);
+        $manager->shouldReceive('device')->once()->with($terminal->name)->andReturn($client);
+        $this->app->instance(DeviceManager::class, $manager);
+
+        $this->actingAs($user)->post(route('events.import'), [
+            'import_terminal_id' => $terminal->id,
+            'import_from' => now(config('attendance.timezone'))->subHour()->format('Y-m-d\TH:i'),
+            'import_to' => now(config('attendance.timezone'))->format('Y-m-d\TH:i'),
+        ])->assertSessionHas('success');
+
+        // Only Exit Button (minor 28) and the granted fingerprint entry are imported.
+        $this->assertDatabaseCount('access_events', 2);
+
+        // Even if pre-existing sensor/unknown rows exist in DB, /events must hide them.
+        AccessEvent::create([
+            'terminal_id' => $terminal->id,
+            'event_key' => 'legacy-sensor-21',
+            'occurred_at' => now(),
+            'major' => 5,
+            'minor' => 21,
+            'raw_payload' => ['minor' => 21],
+        ]);
+
+        $this->actingAs($user)
+            ->get(route('events.index', [
+                'from' => now(config('attendance.timezone'))->subHour()->format('Y-m-d\TH:i'),
+                'to' => now(config('attendance.timezone'))->addMinute()->format('Y-m-d\TH:i'),
+            ]))
+            ->assertOk()
+            ->assertSee($person->name)
+            ->assertSee('Exit Button')
+            ->assertSee('Door exit')
+            ->assertDontSee('Unknown person')
+            ->assertDontSee('Door Sensor');
+    }
 }

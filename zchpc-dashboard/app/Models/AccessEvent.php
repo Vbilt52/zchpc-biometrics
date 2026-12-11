@@ -65,6 +65,10 @@ class AccessEvent extends Model
 
     public function displayName(): string
     {
+        if ((int) $this->major === 5 && (int) $this->minor === 28 && ! $this->personnel && blank($this->person_name)) {
+            return 'Exit Button';
+        }
+
         return $this->personnel?->name ?: ($this->person_name ?: 'Unknown person');
     }
 

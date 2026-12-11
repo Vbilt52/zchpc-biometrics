@@ -230,9 +230,22 @@ class EventController extends Controller
         $query = AccessEvent::query()->whereBetween('occurred_at', [$filters['from']->copy()->utc(), $filters['to']->copy()->utc()]);
         if (($filters['outcome'] ?? 'all') === 'denied') {
             $query->failedAttempt();
-        }
-        if (($filters['outcome'] ?? 'all') === 'granted') {
+        } elseif (($filters['outcome'] ?? 'all') === 'granted') {
             $query->grantedAccess();
+        } else {
+            // Show only confirmed access entries (with an employee identity) and Exit Button events;
+            // exclude door-sensor noise (21-24), system events (major != 5), and anonymous unknowns.
+            $query->where(function (Builder $q): void {
+                $q->where(function (Builder $granted): void {
+                    $granted->grantedAccess()
+                        ->where(function (Builder $hasIdentity): void {
+                            $hasIdentity->where(fn (Builder $e) => $e->whereNotNull('employee_no')->where('employee_no', '!=', ''))
+                                ->orWhere(fn (Builder $p) => $p->whereNotNull('person_name')->where('person_name', '!=', ''));
+                        });
+                })
+                    ->orWhere(fn (Builder $exit) => $exit->where('major', 5)->where('minor', 28))
+                    ->orWhere(fn (Builder $untyped) => $untyped->whereNull('major')->whereNull('minor')->whereNull('event_type'));
+            });
         }
 
         if (! empty($filters['door_id'])) {
