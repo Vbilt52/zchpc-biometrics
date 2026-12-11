@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AccessEvent;
 use App\Models\Terminal;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Shaykhnazar\HikvisionIsapi\Client\DeviceManager;
 
@@ -24,7 +25,10 @@ class EventImportService
         $updated = 0;
         $processed = 0;
         $truncated = false;
+        $this->resolvedClient = null;
         $identities = PersonnelDeviceIdentity::map($terminal);
+        $records = [];
+        $missingDeviceIds = [];
 
         foreach ($this->events($terminal, $from, $to) as $event) {
             if ($processed >= self::MAX_EVENTS_PER_IMPORT) {
@@ -33,8 +37,8 @@ class EventImportService
             }
 
             $processed++;
-            $employeeNo = $this->eventValue($event, ['employeeNoString', 'employeeNo']);
-            $employeeNo = $identities[$employeeNo] ?? $employeeNo;
+            $rawEmployeeNo = $this->eventValue($event, ['employeeNoString', 'employeeNo']);
+            $employeeNo = $rawEmployeeNo !== null ? ($identities[$rawEmployeeNo] ?? $rawEmployeeNo) : null;
             $major = $this->eventInteger($event, 'major');
             $minor = $this->eventInteger($event, 'minor');
             $eventType = $this->eventValue($event, ['eventType']);
@@ -44,20 +48,49 @@ class EventImportService
             }
 
             $personName = $this->eventValue($event, ['name', 'employeeName'])
-                ?? ($employeeNo !== null ? ($namesByEmployeeNo[$employeeNo] ?? null) : null);
+                ?? ($employeeNo !== null ? ($namesByEmployeeNo[$employeeNo] ?? null) : null)
+                ?? ($rawEmployeeNo !== null ? ($namesByEmployeeNo[$rawEmployeeNo] ?? null) : null);
+
+            if ($personName === null && $rawEmployeeNo !== null && trim($rawEmployeeNo) !== '') {
+                $missingDeviceIds[$rawEmployeeNo] = $rawEmployeeNo;
+            }
+
+            $records[] = [
+                'event_key' => $this->eventKey($terminal, $event),
+                'raw_employee_no' => $rawEmployeeNo,
+                'employee_no' => $employeeNo,
+                'person_name' => $personName,
+                'occurred_at' => $this->eventTime($event),
+                'major' => $major,
+                'minor' => $minor,
+                'verify_mode' => $this->eventValue($event, ['currentVerifyMode', 'verifyMode', 'type']),
+                'event_type' => $eventType,
+                'raw_payload' => $event,
+            ];
+        }
+
+        $deviceNames = $missingDeviceIds === []
+            ? []
+            : $this->lookupDeviceUserNames($terminal, array_values($missingDeviceIds), $this->resolvedClient);
+
+        foreach ($records as $record) {
+            $personName = $record['person_name'];
+            if ($personName === null && $record['raw_employee_no'] !== null) {
+                $personName = $deviceNames[$record['raw_employee_no']] ?? null;
+            }
 
             $stored = AccessEvent::updateOrCreate(
-                ['event_key' => $this->eventKey($terminal, $event)],
+                ['event_key' => $record['event_key']],
                 [
                     'terminal_id' => $terminal->id,
-                    'employee_no' => $employeeNo,
+                    'employee_no' => $record['employee_no'],
                     'person_name' => $personName,
-                    'occurred_at' => $this->eventTime($event),
-                    'major' => $major,
-                    'minor' => $minor,
-                    'verify_mode' => $this->eventValue($event, ['currentVerifyMode', 'verifyMode', 'type']),
-                    'event_type' => $eventType,
-                    'raw_payload' => $event,
+                    'occurred_at' => $record['occurred_at'],
+                    'major' => $record['major'],
+                    'minor' => $record['minor'],
+                    'verify_mode' => $record['verify_mode'],
+                    'event_type' => $record['event_type'],
+                    'raw_payload' => $record['raw_payload'],
                 ],
             );
 
@@ -65,6 +98,84 @@ class EventImportService
         }
 
         return compact('imported', 'updated', 'truncated');
+    }
+
+    /**
+     * Resolve unknown device employee numbers against the terminal's UserInfo table
+     * so events from device-only enrollments still display the person's name.
+     *
+     * @param  list<string>  $employeeNos
+     * @return array<string, string>
+     */
+    private ?object $resolvedClient = null;
+
+    public function lookupDeviceUserNames(Terminal $terminal, array $employeeNos, ?object $client = null): array
+    {
+        $resolved = [];
+        $uncached = [];
+
+        foreach (array_values(array_unique(array_filter($employeeNos, fn ($id) => trim((string) $id) !== ''))) as $employeeNo) {
+            $cached = Cache::get($this->deviceUserNameCacheKey($terminal, $employeeNo));
+            if (is_string($cached) && trim($cached) !== '') {
+                $resolved[$employeeNo] = $cached;
+            } else {
+                $uncached[] = $employeeNo;
+            }
+        }
+
+        if ($uncached === [] || ! $terminal->supports('personnel_sync')) {
+            return $resolved;
+        }
+
+        try {
+            $client ??= $this->deviceManager->device($terminal->name);
+        } catch (\Throwable) {
+            return $resolved;
+        }
+
+        foreach (array_chunk($uncached, 30) as $chunk) {
+            try {
+                $response = $client->post('/ISAPI/AccessControl/UserInfo/Search?format=json', [
+                    'UserInfoSearchCond' => [
+                        'searchID' => bin2hex(random_bytes(8)),
+                        'searchResultPosition' => 0,
+                        'maxResults' => count($chunk),
+                        'EmployeeNoList' => array_map(
+                            static fn (string $id): array => ['employeeNo' => $id],
+                            $chunk,
+                        ),
+                    ],
+                ]);
+
+                $users = $response['UserInfoSearch']['UserInfo'] ?? [];
+                if (! is_array($users)) {
+                    continue;
+                }
+                $users = array_is_list($users) ? $users : [$users];
+
+                foreach ($users as $user) {
+                    if (! is_array($user)) {
+                        continue;
+                    }
+                    $empNo = isset($user['employeeNo']) ? trim((string) $user['employeeNo']) : '';
+                    $name = isset($user['name']) ? trim((string) $user['name']) : '';
+                    if ($empNo !== '' && $name !== '') {
+                        $name = Str::limit($name, 128, '');
+                        $resolved[$empNo] = $name;
+                        Cache::put($this->deviceUserNameCacheKey($terminal, $empNo), $name, now()->addMinutes(15));
+                    }
+                }
+            } catch (\Throwable) {
+                // Keep event import resilient if the terminal is temporarily busy or locked.
+            }
+        }
+
+        return $resolved;
+    }
+
+    private function deviceUserNameCacheKey(Terminal $terminal, string $employeeNo): string
+    {
+        return "terminal-user-name:{$terminal->id}:{$employeeNo}";
     }
 
     /** Skip anonymous door-sensor and system noise; keep person events, exits, grants, and denials. */
@@ -144,6 +255,7 @@ class EventImportService
     protected function events(Terminal $terminal, Carbon $from, Carbon $to): \Generator
     {
         $client = $this->deviceManager->device($terminal->name);
+        $this->resolvedClient = $client;
         $searchId = bin2hex(random_bytes(8));
         $position = 0;
         do {

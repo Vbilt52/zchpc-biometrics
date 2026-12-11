@@ -43,7 +43,7 @@ class TerminalEventSyncService
             $from = $state->through_at
                 ? $state->through_at->copy()->subMinutes(2)->max($state->started_at)
                 : $state->started_at->copy();
-            $names = Personnel::pluck('name', 'employee_no')->all();
+            $names = Personnel::withTrashed()->pluck('name', 'employee_no')->all();
             $window = 3600;
 
             try {

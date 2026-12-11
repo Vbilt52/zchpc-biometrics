@@ -69,6 +69,10 @@ class AccessEvent extends Model
             return 'Exit Button';
         }
 
+        if ((int) $this->major === 5 && (int) $this->minor === 27 && ! $this->personnel && blank($this->person_name)) {
+            return 'Remote Unlock';
+        }
+
         return $this->personnel?->name ?: ($this->person_name ?: 'Unknown person');
     }
 
@@ -142,8 +146,12 @@ class AccessEvent extends Model
             return 'Card / PIN';
         }
 
-        if (in_array($minor, [38, 39, 40, 41, 42, 25, 26, 27], true)) {
+        if (in_array($minor, [38, 39, 40, 41, 42, 25, 26], true)) {
             return 'Fingerprint';
+        }
+
+        if ($minor === 27) {
+            return 'Remote Unlock';
         }
 
         if (in_array($minor, [75, 76, 77, 78, 79, 65, 66], true)) {

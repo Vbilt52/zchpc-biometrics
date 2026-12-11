@@ -111,4 +111,102 @@ class TerminalEventSyncTest extends TestCase
         $this->actingAs(User::factory()->create())->get('/events')
             ->assertOk()->assertSee('Waiting for first collection')->assertSee('Prince');
     }
+
+    public function test_import_resolves_unknown_device_user_name_from_terminal(): void
+    {
+        $terminal = $this->terminal();
+        $client = Mockery::mock(HikvisionClient::class);
+        $client->shouldReceive('post')->once()
+            ->with('/ISAPI/AccessControl/AcsEvent', Mockery::any())
+            ->andReturn(['AcsEvent' => [
+                'responseStatusStrg' => 'OK',
+                'InfoList' => [[
+                    'major' => 5,
+                    'minor' => 38,
+                    'time' => '2026-12-11T10:10:33+02:00',
+                    'employeeNoString' => '181',
+                    'currentVerifyMode' => 'fingerPrint',
+                ]],
+            ]]);
+        $client->shouldReceive('post')->once()
+            ->with('/ISAPI/AccessControl/UserInfo/Search?format=json', Mockery::on(function (array $payload): bool {
+                return ($payload['UserInfoSearchCond']['EmployeeNoList'][0]['employeeNo'] ?? null) === '181';
+            }))
+            ->andReturn(['UserInfoSearch' => [
+                'responseStatusStrg' => 'OK',
+                'UserInfo' => [['employeeNo' => '181', 'name' => 'Moila']],
+            ]]);
+
+        $manager = Mockery::mock(DeviceManager::class);
+        $manager->shouldReceive('device')->with('Entrance')->andReturn($client);
+
+        $result = (new EventImportService($manager))->import(
+            $terminal,
+            Carbon::parse('2026-12-11 08:00:00Z'),
+            Carbon::parse('2026-12-11 09:00:00Z'),
+            [],
+        );
+
+        $this->assertSame(1, $result['imported']);
+        $event = AccessEvent::first();
+        $this->assertSame('181', $event->employee_no);
+        $this->assertSame('Moila', $event->person_name);
+        $this->assertSame('Moila', $event->displayName());
+    }
+
+    public function test_remote_unlock_minor_27_displays_remote_unlock_instead_of_unknown_person(): void
+    {
+        $terminal = $this->terminal();
+        $event = AccessEvent::create([
+            'terminal_id' => $terminal->id,
+            'event_key' => 'remote-unlock-test',
+            'employee_no' => '',
+            'person_name' => null,
+            'occurred_at' => now(),
+            'major' => 5,
+            'minor' => 27,
+            'verify_mode' => '0',
+            'event_type' => null,
+            'raw_payload' => ['major' => 5, 'minor' => 27],
+        ]);
+
+        $this->assertSame('Remote Unlock', $event->displayName());
+        $this->assertSame('Remote Unlock', $event->methodLabel());
+        $this->assertSame('Granted', $event->outcomeLabel());
+    }
+
+    public function test_resolve_names_command_backfills_from_device(): void
+    {
+        $terminal = $this->terminal();
+        $event = AccessEvent::create([
+            'terminal_id' => $terminal->id,
+            'event_key' => 'backfill-181',
+            'employee_no' => '181',
+            'person_name' => null,
+            'occurred_at' => now(),
+            'major' => 5,
+            'minor' => 38,
+            'verify_mode' => 'fingerPrint',
+            'event_type' => null,
+            'raw_payload' => ['major' => 5, 'minor' => 38, 'employeeNoString' => '181'],
+        ]);
+
+        $client = Mockery::mock(HikvisionClient::class);
+        $client->shouldReceive('post')->once()
+            ->with('/ISAPI/AccessControl/UserInfo/Search?format=json', Mockery::any())
+            ->andReturn(['UserInfoSearch' => [
+                'responseStatusStrg' => 'OK',
+                'UserInfo' => [['employeeNo' => '181', 'name' => 'Moila']],
+            ]]);
+
+        $manager = Mockery::mock(DeviceManager::class);
+        $manager->shouldReceive('device')->with('Entrance')->andReturn($client);
+        $this->app->instance(DeviceManager::class, $manager);
+
+        $this->artisan('events:resolve-names')
+            ->assertExitCode(0);
+
+        $this->assertSame('Moila', $event->fresh()->person_name);
+        $this->assertSame('Moila', $event->fresh()->displayName());
+    }
 }
